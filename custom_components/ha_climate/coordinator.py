@@ -1614,30 +1614,45 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     # Away / vacation
     # ------------------------------------------------------------------
     def presence(self, now: datetime | None = None) -> dict[str, Any]:
-        """Return whether the house is home, away or on vacation, and why.
+        """Return whether the house is home, partly home, away or on vacation, and why.
 
-        A manual choice wins until its end time. Otherwise the house is away
-        when every chosen person / tracker has been away for at least the
-        delay, so a short walk with the dog does not lower anything. Unknown or
-        unavailable trackers count as home (better warm than cold).
+        Automatically the house is only home or away: away when every chosen
+        person / tracker has been away for at least the delay, so a short walk
+        with the dog does not lower anything. Unknown or unavailable trackers
+        count as home (better warm than cold).
+
+        By hand: home, away, vacation (until a moment) or partly home. Partly
+        home ends by itself as soon as somebody else comes home, and at
+        midnight; when everybody leaves it still becomes away after the delay.
         """
         now = now or dt_util.now()
+        people = self._people()
+        auto = self._auto_presence(people, now)
         override = self._stored.get("presence")
         if override:
             until = dt_util.parse_datetime(override.get("until") or "")
-            if until is not None and until <= now:
+            home_now = sum(1 for p in people if p["home"])
+            ended = until is not None and until <= now
+            if override["mode"] == "partial" and home_now > override.get("home_count", home_now):
+                ended = True
+                self.log_event("settings", "Deels thuis beëindigd: er kwam iemand thuis")
+            if ended:
                 self._stored["presence"] = override = None
                 self._async_save()
-        if override:
-            return {
-                "mode": override["mode"],
-                "source": "manual",
-                "until": override.get("until"),
-                "since": override.get("since"),
-                "away_at": None,
-                "people": self._people(),
-            }
-        people = self._people()
+        if not override:
+            return auto
+        if override["mode"] == "partial" and auto["mode"] == "away":
+            return {**auto, "partial": True}
+        return {
+            **auto,
+            "mode": override["mode"],
+            "source": "manual",
+            "until": override.get("until"),
+            "since": override.get("since"),
+            "away_at": auto["away_at"] if override["mode"] == "partial" else None,
+        }
+
+    def _auto_presence(self, people: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
         result = {"mode": "home", "source": "auto" if people else "none", "until": None,
                   "since": None, "away_at": None, "people": people}
         # When each person left, kept while they move between zones (work → shop).
@@ -1648,25 +1663,16 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 self._left_at.setdefault(
                     p["entity_id"], dt_util.parse_datetime(p["since"] or "") or now
                 )
-        away = [p for p in people if not p["home"]]
-        if not away:
+        if not people or any(p["home"] for p in people):
             return result
         delay = timedelta(minutes=float(self.config.get(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY)))
         # The delay counts from the last person who left.
-        since = max(self._left_at[p["entity_id"]] for p in away)
+        since = max(self._left_at[p["entity_id"]] for p in people)
         result["since"] = since.isoformat()
-        everybody = len(away) == len(people)
         if now - since >= delay:
-            result["mode"] = "away" if everybody else "partial"
+            result["mode"] = "away"
         else:
             result["away_at"] = (since + delay).isoformat()
-            result["pending"] = "away" if everybody else "partial"
-            if not everybody:
-                return result
-            # Everybody gone but not long enough: the house may already be partly away.
-            earlier = [self._left_at[p["entity_id"]] for p in away]
-            if len(people) > 1 and now - min(earlier) >= delay:
-                result["mode"] = "partial"
         return result
 
     def _people(self) -> list[dict[str, Any]]:
@@ -1691,16 +1697,23 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         if mode == "auto":
             self._stored["presence"] = None
         else:
+            now = dt_util.now()
+            if mode == "partial" and until is None:
+                # Partly home is for today: it never lingers into the next day.
+                until = dt_util.start_of_local_day(now) + timedelta(days=1)
             self._stored["presence"] = {
                 "mode": mode,
                 "until": until.isoformat() if until else None,
-                "since": dt_util.now().isoformat(),
+                "since": now.isoformat(),
+                # Partly home ends when more people are home than now.
+                "home_count": sum(1 for p in self._people() if p["home"]),
             }
         self.log_event(
             "settings",
             {"auto": "Aanwezigheid: automatisch", "home": "Aanwezigheid: thuis",
-             "away": "Afwezig ingeschakeld", "vacation": "Vakantie ingeschakeld"}[mode]
-            + (f" tot {dt_util.as_local(until).strftime('%d-%m %H:%M')}" if until else ""),
+             "away": "Afwezig ingeschakeld", "vacation": "Vakantie ingeschakeld",
+             "partial": "Deels thuis ingeschakeld"}[mode]
+            + (f" tot {dt_util.as_local(until).strftime('%d-%m %H:%M')}" if until and mode != "partial" else ""),
         )
         self._async_save()
         await self._async_tick(dt_util.now())

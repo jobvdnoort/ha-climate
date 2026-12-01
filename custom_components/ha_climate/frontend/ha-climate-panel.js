@@ -588,27 +588,31 @@ class HaClimatePanel extends HTMLElement {
     };
     const cur = PM[p.mode] || PM.home;
     let detail;
-    if (p.source === "manual") {
+    const lowered = this._state.rooms.filter((r) => (r.config.partial_offset || 0) < 0).length;
+    if (p.mode === "partial") {
+      detail = `${lowered ? `${lowered} kamer${lowered === 1 ? "" : "s"} iets kouder` : "Stel bij Schema's per kamer in wat kouder mag"} · tot er iemand anders thuiskomt (uiterlijk middernacht)`;
+      if (p.away_at) detail += ` · iedereen weg: afwezig om ${timeOf(p.away_at)}`;
+    } else if (p.partial) {
+      detail = `Iedereen weg sinds ${timeOf(p.since)} · bij thuiskomst weer deels thuis`;
+    } else if (p.source === "manual") {
       detail = `Handmatig${p.until ? ` tot ${dateTimeLabel(p.until)}` : " tot je het terugzet"}`;
       if (p.mode === "vacation") detail += " · opwarmen begint op tijd vóór je terugkomt";
     } else if (p.source === "auto") {
       const away = people.filter((x) => !x.home).length;
-      const lowered = this._state.rooms.filter((r) => (r.config.partial_offset || 0) < 0).length;
       if (p.mode === "away") detail = `Iedereen weg sinds ${timeOf(p.since)}`;
-      else if (p.pending === "away") detail = `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`;
-      else if (p.mode === "partial") detail = `${people.length - away} van ${people.length} thuis · ${lowered ? `${lowered} kamer${lowered === 1 ? "" : "s"} iets kouder` : "stel per kamer in wat kouder mag (Schema's)"}`;
-      else if (p.pending === "partial") detail = `${people.length - away} van ${people.length} thuis · deels thuis vanaf ${timeOf(p.away_at)}`;
+      else if (p.away_at) detail = `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`;
       else detail = `${people.length - away} van ${people.length} thuis`;
     } else {
       detail = "Stel personen in onder Instellingen om automatisch te verlagen als iedereen weg is";
     }
-    const seg = (mode, label) => `<button class="seg ${(p.source === "manual" ? p.mode : p.source === "auto" ? "auto" : "") === mode ? "active" : ""}" data-action="presence" data-mode="${mode}" ${admin ? "" : "disabled"}>${label}</button>`;
+    const chosen = p.partial ? "partial" : p.source === "manual" ? p.mode : p.source === "auto" ? "auto" : "";
+    const seg = (mode, label) => `<button class="seg ${chosen === mode ? "active" : ""}" data-action="presence" data-mode="${mode}" ${admin ? "" : "disabled"}>${label}</button>`;
     return `<div class="card presence" style="--pc:${cur.color}">
       <div class="pr-icon"><svg viewBox="0 0 24 24"><path d="${cur.icon}"/></svg></div>
       <div class="pr-main"><div><b>${cur.label}</b>${people.length ? ` <span class="muted small">${people.map((x) => `${x.home ? "●" : "○"} ${esc(x.name)}`).join(" · ")}</span>` : ""}</div>
         <div class="muted small">${esc(detail)}</div></div>
       ${admin ? `<div class="pr-actions">
-        <div class="segmented small">${people.length ? seg("auto", "Automatisch") : ""}${seg("home", "Thuis")}${seg("away", "Afwezig")}${seg("vacation", "Vakantie…")}</div>
+        <div class="segmented small">${people.length ? seg("auto", "Automatisch") : ""}${seg("home", "Thuis")}${seg("partial", "Deels thuis")}${seg("away", "Afwezig")}${seg("vacation", "Vakantie…")}</div>
         ${this._vacationForm ? `<div class="vac-form"><input type="datetime-local" name="vacation_until" value="${esc(this._vacationForm)}">
           <button class="btn small" data-action="vacation-save">Vakantie tot dan</button><button class="btn text small" data-action="vacation-cancel">Annuleren</button></div>` : ""}
       </div>` : ""}
@@ -774,7 +778,7 @@ class HaClimatePanel extends HTMLElement {
               <div class="lr-main"><div>Optimum start</div><div class="muted small">${sch.optimum_start ? `${room.preheat.method === "model" ? "geleerd model" : "veilige fallback"}${room.preheat.lead_minutes !== null ? `, ${minutesText(room.preheat.lead_minutes)} opwarmen` : ""}` : "uit"}</div></div>
               <b>${sch.optimum_start && room.preheat.next_heating_start ? timeOf(room.preheat.next_heating_start) : "–"}</b></div>
             <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.walk}"/></svg></div>
-              <div class="lr-main"><div>Niet iedereen thuis</div><div class="muted small">${(room.config.partial_offset || 0) < 0 ? "iets kouder zolang niet iedereen thuis is" : "blijft op comfort"} · iedereen weg: ${fmt(this._state.settings.away_offset, 1)} °C</div></div>
+              <div class="lr-main"><div>Deels thuis</div><div class="muted small">${(room.config.partial_offset || 0) < 0 ? "iets kouder met de knop Deels thuis" : "blijft op comfort"} · iedereen weg: ${fmt(this._state.settings.away_offset, 1)} °C</div></div>
               <b>${(room.config.partial_offset || 0) < 0 ? `${fmt(room.config.partial_offset, 1)} °C` : "–"}</b></div>
             <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.power}"/></svg></div>
               <div class="lr-main"><div>Verlaging voor deze kamer</div><div class="muted small">${this._state.master ? "" : "staat uit voor alle thermostaten · "}HA Climate verlaagt deze kamer volgens het schema</div></div>
@@ -1691,9 +1695,9 @@ class HaClimatePanel extends HTMLElement {
             <label class="field ${absolute ? "hidden" : ""}" data-show="offset"><span>Verlaging (°C)</span>
               <input name="night_offset" type="number" step="0.5" min="-10" max="0" value="${global ? sch.night_offset : c.night_offset ?? sch.night_offset}" ${dis}></label>
           </div>
-          <label class="field partial-field"><span>Als niet iedereen thuis is (°C)</span>
+          <label class="field partial-field"><span>Bij “Deels thuis” (°C)</span>
             <input name="partial_offset" type="number" step="0.5" min="-5" max="0" value="${c.partial_offset ?? 0}" ${dis}>
-            <small>0 = blijft op comfort. Bijv. −1 voor de woonkamer als alleen jij thuis bent en boven werkt.</small></label>
+            <small>0 = blijft op comfort. Bijv. −1 voor de woonkamer als je alleen thuis bent en boven werkt (knop op Kamers).</small></label>
           <div class="sched-section ${blocks ? "" : "hidden"}" data-sched="blocks">
             <p class="muted small">Alleen binnen deze blokken staat de kamer op dagtemperatuur; daarbuiten verlaagd zoals hierboven.
               Met optimum start begint het opwarmen vóór elk blok precies op tijd.</p>
@@ -1860,8 +1864,9 @@ class HaClimatePanel extends HTMLElement {
         <section class="card">
           <h3>Afwezig &amp; vakantie</h3>
           <p class="muted small">Kies de personen (of trackers) van het huishouden. Zijn ze allemaal langer dan de wachttijd weg, dan gaat de verwarming lager;
-            komt er iemand thuis, dan meteen terug naar comfort. Is maar een deel weg (ook na de wachttijd), dan is het <i>deels thuis</i>:
-            kamers waar je bij <i>Schema's</i> "Als niet iedereen thuis is" invult worden dan iets kouder. Een tracker zonder status telt als thuis. Zonder personen kun je
+            komt er iemand thuis, dan meteen terug naar comfort. Een tracker zonder status telt als thuis.
+            Met de knop <i>Deels thuis</i> (tabblad Kamers) worden kamers waar je bij <i>Schema's</i> "Deels thuis" invult iets kouder,
+            tot er iemand anders thuiskomt (uiterlijk middernacht). Zonder personen kun je
             <i>Afwezig</i> en <i>Vakantie</i> met de hand kiezen op het tabblad Kamers.</p>
           <div class="checklist short" id="away-list">${this._entities((x) => /^(person|device_tracker)\./.test(x.entity_id))
             .map((c) => `<label class="check"><input type="checkbox" name="away_entity" value="${esc(c.id)}" ${(st.away_entities || []).includes(c.id) ? "checked" : ""} ${dis}>
@@ -2053,7 +2058,12 @@ class HaClimatePanel extends HTMLElement {
           this._render();
           break;
         }
-        const labels = { auto: "Aanwezigheid: automatisch", home: "Thuis: alles op comfort", away: "Afwezig: verlaagd tot je terug bent" };
+        const labels = {
+          auto: "Aanwezigheid: automatisch",
+          home: "Thuis: alles op comfort",
+          away: "Afwezig: verlaagd tot je terug bent",
+          partial: "Deels thuis: tot er iemand anders thuiskomt",
+        };
         await this._call({ type: "ha_climate/presence/set", mode }, labels[mode]);
         break;
       }

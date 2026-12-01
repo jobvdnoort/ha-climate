@@ -1030,7 +1030,7 @@ async def ws_comfort_shift(hass, connection, msg, entry: HaClimateConfigEntry) -
     {
         vol.Required("type"): "ha_climate/presence/set",
         vol.Optional("entry_id"): str,
-        vol.Required("mode"): vol.In(["auto", "home", "away", "vacation"]),
+        vol.Required("mode"): vol.In(["auto", "home", "away", "vacation", "partial"]),
         vol.Optional("until"): vol.Any(None, str),
     }
 )
