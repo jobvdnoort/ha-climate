@@ -144,3 +144,30 @@ def test_no_effect_tip():
         t for t in adv.build_advice(_rooms(offset=-2), _house(periods=periods))["tips"] if t["id"] in ("revert", "no-effect")
     )
     assert tip["id"] == "revert"  # the earlier setting did better
+
+
+def test_setback_effect_slow_floor_heating():
+    # Slow room (k = 0.02/h): it barely cools, reheating takes long.
+    effect = adv.setback_effect(15.0, 0.02, -2.0, 8.5, 0.3, optimum_start=True)
+    assert effect["drop"] < 2.0
+    assert effect["off_hours"] + effect["reheat_hours"] == pytest.approx(8.5, abs=0.05)
+    # Without optimum start the heating stays off for the whole window.
+    late = adv.setback_effect(15.0, 0.02, -2.0, 8.5, 0.3, optimum_start=False)
+    assert late["off_hours"] == 8.5
+    assert late["degree_hours"] > effect["degree_hours"]
+
+
+def test_setback_effect_fast_room_reaches_setpoint():
+    effect = adv.setback_effect(15.0, 0.3, -2.0, 9.0, 2.0)
+    assert effect["drop"] == pytest.approx(2.0)
+    assert effect["reheat_hours"] == pytest.approx(1.0)
+    assert adv.setback_effect(0, 0.3, -2.0, 9.0, 2.0)["degree_hours"] == 0
+
+
+def test_setback_verdict():
+    assert adv.setback_verdict(5.0, 1.5, True) == "worth"
+    assert adv.setback_verdict(2.0, 1.0, True) == "fair"
+    assert adv.setback_verdict(0.5, 1.0, True) == "little"
+    assert adv.setback_verdict(5.0, 0.1, True) == "little"
+    assert adv.setback_verdict(None, 1.0, True) == "unknown"
+    assert adv.setback_verdict(5.0, 1.0, False) == "off"

@@ -17,7 +17,11 @@ const TABS = [
 const STATUS = {
   heating: { label: "Verwarmen", color: "#ff7043" },
   preheating: { label: "Voorverwarmen", color: "#ffa726" },
-  setback: { label: "Nachtverlaging", color: "#5c6bc0" },
+  setback: { label: "Verlaagd", color: "#5c6bc0" },
+  away: { label: "Afwezig", color: "#7e57c2" },
+  partial: { label: "Deels thuis", color: "#9575cd" },
+  vacation: { label: "Vakantie", color: "#26a69a" },
+  cooling: { label: "Koelen", color: "#29b6f6" },
   fireplace: { label: "Openhaard actief", color: "#e53935" },
   idle: { label: "Op temperatuur", color: "#43a047" },
   off: { label: "Uit", color: "#9e9e9e" },
@@ -174,6 +178,54 @@ class HaClimatePanel extends HTMLElement {
     this._hourlyDay = null;
     this._advice = null;
     this._editing = false;
+    this._prefs = this._loadPrefs();
+    this._pendingComfort = {};
+    this._pendingShift = {};
+    this._traces = null;
+    this._tracesAt = 0;
+    this._detail = null;
+    this._detailHours = 24;
+    this._detailTrace = null;
+  }
+
+  _loadPrefs() {
+    try {
+      return { sort: "custom", view: "cards", ...JSON.parse(localStorage.getItem("ha-climate-prefs") || "{}") };
+    } catch (err) {
+      return { sort: "custom", view: "cards" };
+    }
+  }
+
+  _savePrefs() {
+    try {
+      localStorage.setItem("ha-climate-prefs", JSON.stringify(this._prefs));
+    } catch (err) {
+      /* ignore */
+    }
+  }
+
+  /* Sparklines of all rooms (6 h), refreshed every 5 minutes. */
+  async _loadTraces(force = false) {
+    if (!force && this._traces && Date.now() - this._tracesAt < 300000) return;
+    this._tracesAt = Date.now();
+    try {
+      this._traces = await this._ws({ type: "ha_climate/room/trace", hours: 6 });
+    } catch (err) {
+      this._traces = this._traces || { rooms: {} };
+    }
+    if (this._tab === "rooms" && !this._detail && !this._dialog && !this._editing && !this._dirty) this._render();
+  }
+
+  async _loadDetailTrace() {
+    const id = this._detail;
+    if (!id) return;
+    try {
+      const trace = await this._ws({ type: "ha_climate/room/trace", hours: this._detailHours, room_ids: [id] });
+      if (this._detail === id) this._detailTrace = trace;
+    } catch (err) {
+      this._detailTrace = { times: [], rooms: {} };
+    }
+    this._renderRoomHistory();
   }
 
   /* ---------- Home Assistant properties ---------- */
@@ -205,6 +257,7 @@ class HaClimatePanel extends HTMLElement {
     }, 30000);
     this._resize = new ResizeObserver(() => {
       if (this._tab === "analytics") this._renderCharts();
+      if (this._tab === "rooms" && this._detail) this._renderRoomHistory();
     });
     this._resize.observe(this);
   }
@@ -242,6 +295,7 @@ class HaClimatePanel extends HTMLElement {
       this._error = null;
       if (this._tab === "analytics") await this._loadHistory();
       if (this._tab === "tips") await this._loadAdvice();
+      if (this._tab === "rooms") this._loadTraces();
     } catch (err) {
       this._error = err?.message || "HA Climate is niet geladen.";
     }
@@ -361,6 +415,7 @@ class HaClimatePanel extends HTMLElement {
     }
     this._bind();
     if (this._tab === "analytics") this._renderCharts();
+    if (this._tab === "rooms" && this._detail) this._renderRoomHistory();
   }
 
   _renderBusy() {
@@ -388,94 +443,492 @@ class HaClimatePanel extends HTMLElement {
   }
 
   /* ----- Rooms ----- */
-  _renderRooms() {
-    const s = this._state;
-    const fp = s.fireplace;
+  _sortedRooms() {
+    const rooms = [...this._state.rooms];
+    const order = { heating: 0, preheating: 1, fireplace: 2, idle: 3, setback: 4, off: 5, unavailable: 6 };
+    const num = (v, fallback) => (v === null || v === undefined ? fallback : v);
+    const by = {
+      name: (a, b) => a.name.localeCompare(b.name, "nl"),
+      temp_desc: (a, b) => num(b.current_temperature, -99) - num(a.current_temperature, -99),
+      temp_asc: (a, b) => num(a.current_temperature, 99) - num(b.current_temperature, 99),
+      deviation: (a, b) =>
+        Math.abs(num(b.current_temperature, 0) - num(b.target_temperature, num(b.current_temperature, 0))) -
+        Math.abs(num(a.current_temperature, 0) - num(a.target_temperature, num(a.current_temperature, 0))),
+      humidity: (a, b) => num(b.humidity, -1) - num(a.humidity, -1),
+      status: (a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || a.name.localeCompare(b.name, "nl"),
+    }[this._prefs.sort];
+    return by ? rooms.sort(by) : rooms;
+  }
+
+  _comfortValue(room, entityId = null) {
+    if (entityId) {
+      const key = `${room.id}|${entityId}`;
+      if (this._pendingComfort[key] !== undefined) return this._pendingComfort[key];
+      const loop = room.loops.find((l) => l.entity_id === entityId);
+      return loop?.comfort ?? loop?.target_temperature ?? null;
+    }
+    const base = room.comfort_temperature;
+    const delta = this._pendingShift[room.id];
+    return base === null || base === undefined ? null : delta ? Math.round((base + delta) * 10) / 10 : base;
+  }
+
+  _comfortControl(room, entityId = null, small = true) {
     const admin = this._admin;
-    const rooms = s.rooms
-      .map((room) => {
-        const status = STATUS[room.status] || STATUS.idle;
-        const loops = room.loops
-          .map(
-            (l) => `<li><span>${esc(l.name || l.entity_id)}</span>
-            <span class="muted">${fmt(l.current_temperature, 1, "°C")} → ${fmt(l.target_temperature, 1, "°C")}
-            ${l.hvac_action === "heating" ? '<span class="dot heat" title="verwarmt"></span>' : ""}</span></li>`
-          )
-          .join("");
-        const preheat = room.schedule.optimum_start && room.preheat.next_heating_start
-          ? `<div class="row small"><span>Optimum start</span><span>${timeOf(room.preheat.next_heating_start)} (${room.preheat.method === "model" ? "model" : "veilige fallback"})</span></div>`
-          : "";
-        return `
-        <div class="card room">
-          <div class="room-head">
-            <div>
-              <div class="room-name">${esc(room.name)}${room.has_fireplace ? ' <span title="openhaard">🔥</span>' : ""}</div>
-              <span class="chip" style="--chip:${status.color}">${status.label}</span>
-            </div>
-            <label class="switch" title="Nachtverlaging voor deze kamer">
-              <input type="checkbox" data-action="room-enable" data-room="${room.id}" ${room.enabled ? "checked" : ""} ${admin ? "" : "disabled"}>
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="temps">
-            <div><div class="big">${fmt(room.current_temperature, 1)}<small>°C</small></div><div class="muted">huidig</div></div>
-            <div class="setpoint" data-room-setpoint="${room.id}">
-              <div class="thermo">
-                ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="-0.5" aria-label="Doeltemperatuur lager">−</button>` : ""}
-                <button class="sp-btn" data-action="edit-temp" data-kind="room" data-room="${room.id}" ${admin ? 'title="Klik om een temperatuur in te typen"' : "disabled"}>
-                  <span class="sp-value">${fmt(this._pendingTemp[room.id] ?? room.target_temperature, 1)}</span><small>°C</small></button>
-                ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="0.5" aria-label="Doeltemperatuur hoger">+</button>` : ""}
-              </div>
-              <div class="muted"><span class="sp-label">doel nu</span></div>
-            </div>
-            <div><div class="mid">${fmt(room.comfort_temperature, 1)}<small>°C</small></div><div class="muted">dag</div></div>
-          </div>
-          ${room.schedule.periods && room.schedule.periods.length
-            ? `<div class="row small"><span>Comfort</span><span>${room.schedule.periods.map((p) => `${p.start}–${p.end}`).join(", ")};
-            anders ${room.schedule.night_temp !== null ? fmt(room.schedule.night_temp, 1, "°C") : fmt(room.schedule.night_offset, 1, "°C")}</span></div>`
-            : `<div class="row small"><span>Nacht</span><span>${room.schedule.night_start} – ${room.schedule.optimum_start ? room.schedule.comfort_time : room.schedule.night_end},
-            ${room.schedule.night_temp !== null ? fmt(room.schedule.night_temp, 1, "°C") : fmt(room.schedule.night_offset, 1, "°C")}</span></div>`}
-          ${preheat}
-          ${room.valves && room.valves.length ? this._renderValves(room) : ""}
-          ${room.aircos && room.aircos.length ? this._renderAirco(room, admin) : ""}
-          <div class="row small"><span>Model</span><span>${this._confidenceBar(room.model.confidence)}</span></div>
-          <details><summary>${room.loops.length} lus${room.loops.length === 1 ? "" : "sen"}</summary><ul class="loops">${loops}</ul></details>
-          ${admin ? `<div class="actions">
-            <button class="btn text" data-action="edit-room" data-room="${room.id}">Bewerken</button>
-            <button class="btn text danger" data-action="delete-room" data-room="${room.id}">Verwijderen</button>
-          </div>` : ""}
-        </div>`;
-      })
-      .join("");
+    const value = this._comfortValue(room, entityId);
+    const key = entityId ? `${room.id}|${entityId}` : room.id;
+    const pending = entityId ? this._pendingComfort[key] !== undefined : !!this._pendingShift[room.id];
+    const data = `data-room="${room.id}" ${entityId ? `data-entity="${esc(entityId)}"` : ""}`;
+    return `<span class="thermo ${small ? "small" : ""} ${pending ? "pending" : ""}" data-comfort="${esc(key)}">
+      ${admin ? `<button class="step-btn" data-action="comfort-step" ${data} data-delta="-0.5" aria-label="Comfort lager">−</button>` : ""}
+      <button class="sp-btn" data-action="edit-temp" data-kind="${entityId ? "loop" : "comfort"}" ${data} ${admin ? 'title="Klik om een temperatuur in te typen"' : "disabled"}>
+        <span class="sp-value">${fmt(value, 1)}</span><small>°C</small></button>
+      ${admin ? `<button class="step-btn" data-action="comfort-step" ${data} data-delta="0.5" aria-label="Comfort hoger">+</button>` : ""}
+    </span>`;
+  }
+
+  _comfortSource(room) {
+    const own = room.loops.filter((l) => l.own_comfort !== null && l.own_comfort !== undefined).length;
+    if (own) return `${own} thermostaat${own === 1 ? "" : "en"} met eigen waarde`;
+    if (room.config.day_temp !== null && room.config.day_temp !== undefined) return "vast ingesteld";
+    return "volgt de thermostaat";
+  }
+
+  _humidityChip(room, withLabel = false) {
+    if (room.humidity === null || room.humidity === undefined) return "";
+    const st = HUMIDITY[room.humidity_info?.status] || HUMIDITY.ok;
+    return `<span class="hum" style="--hum:${st.color}" title="${esc(st.label)}${room.humidity_info?.dew_point !== null ? ` · dauwpunt ${fmt(room.humidity_info.dew_point, 1, "°C")}` : ""}">
+      <svg viewBox="0 0 24 24"><path d="${ICONS.drop}"/></svg>${fmt(room.humidity, 0)}%${withLabel ? ` · ${esc(st.label)}` : ""}</span>`;
+  }
+
+  _roomHint(room) {
+    const s = room.schedule;
+    if (room.status === "setback") return { icon: ICONS.moon, text: `Verlaagd${room.preheat.next_heating_start ? ` · opwarmen vanaf ${timeOf(room.preheat.next_heating_start)}` : ""}` };
+    if (room.status === "preheating") return { icon: ICONS.clock, text: `Voorverwarmen naar ${fmt(room.comfort_temperature, 1, "°C")}` };
+    if (room.status === "fireplace") return { icon: ICONS.fire, text: "Openhaard brandt – niet in het model" };
+    const ac = room.airco_control;
+    if (ac?.until) return { icon: ICONS.snow, text: `Airco aan tot ${timeOf(ac.until)}` };
+    if (room.status === "away" || room.status === "vacation") return { icon: ICONS.walk, text: room.status === "away" ? "Verlaagd: iedereen weg" : "Vakantiestand" };
+    if (room.status === "partial") return { icon: ICONS.home, text: `Deels thuis: ${fmt(room.config.partial_offset, 1)} °C` };
+    if (ac && ac.mode === "presence") return { icon: ICONS.walk, text: ac.occupied ? "Iemand aanwezig" : ac.occupied === false ? "Niemand aanwezig" : "Aan met “Ik ben er”" };
+    if (room.airco_active) return { icon: ICONS.snow, text: "Airco actief" };
+    if (s.optimum_start && room.preheat.next_heating_start) return { icon: ICONS.clock, text: `Optimum start ${timeOf(room.preheat.next_heating_start)}` };
+    if (!room.enabled || !this._state.master) return { icon: ICONS.pause, text: "Verlaging uit" };
+    if (s.periods && s.periods.length) {
+      const next = nextChange(room, this._state.now);
+      return next ? { icon: ICONS.clock, text: next } : null;
+    }
+    return { icon: ICONS.moon, text: `Verlaging ${s.night_start}–${s.optimum_start ? s.comfort_time : s.night_end}` };
+  }
+
+  _renderRooms() {
+    if (this._detail) {
+      const room = this._state.rooms.find((r) => r.id === this._detail);
+      if (room) return this._renderRoomDetail(room);
+      this._detail = null;
+    }
+    const s = this._state;
+    const admin = this._admin;
+    const rooms = this._sortedRooms();
+    const heating = s.rooms.filter((r) => ["heating", "preheating"].includes(r.status)).length;
+    const lowered = s.rooms.filter((r) => r.status === "setback").length;
+    const hums = s.rooms.map((r) => r.humidity).filter((v) => v !== null && v !== undefined);
+    const risky = s.rooms.filter((r) => ["risk", "mold"].includes(r.humidity_info?.status)).length;
+    const saved = s.energy?.saved_total;
+    const chip = (icon, label, value, color = "") =>
+      `<span class="pill" ${color ? `style="--pill:${color}"` : ""}><svg viewBox="0 0 24 24"><path d="${icon}"/></svg>${label}${value !== "" ? ` <b>${value}</b>` : ""}</span>`;
+    const chips = [
+      chip(ICONS.home, "Kamers", s.rooms.length),
+      chip(ICONS.fire, "Verwarmen", heating, heating ? STATUS.heating.color : ""),
+      lowered ? chip(ICONS.moon, "Verlaagd", lowered, STATUS.setback.color) : "",
+      chip(ICONS.thermo, "Buiten", `${fmt(s.outdoor_temperature, 1, "°C")}${s.outdoor_humidity !== null && s.outdoor_humidity !== undefined ? ` · ${fmt(s.outdoor_humidity, 0, "%")}` : ""}`),
+      hums.length ? chip(ICONS.drop, "Vocht gem.", fmt(hums.reduce((a, b) => a + b, 0) / hums.length, 0, "%")) : "",
+      risky ? chip(ICONS.alert, "Vochtrisico", risky, HUMIDITY.risk.color) : "",
+      s.fireplace.configured ? chip(ICONS.fire, "Openhaard", s.fireplace.active ? "aan" : "uit", s.fireplace.active ? STATUS.fireplace.color : "") : "",
+      saved !== null && saved !== undefined ? chip(ICONS.leaf, "Bespaard", `${fmt(saved, 1, "m³")} · ${euro(saved * s.energy.gas_price)}`, saved > 0 ? "#43a047" : "") : "",
+    ].join("");
+    const sorts = [
+      ["custom", "Eigen volgorde"], ["name", "Naam"], ["status", "Status"], ["temp_desc", "Warmste eerst"],
+      ["temp_asc", "Koudste eerst"], ["deviation", "Grootste afwijking"], ["humidity", "Vochtigste eerst"],
+    ];
+    const body = !rooms.length
+      ? `<div class="card empty"><h2>Nog geen kamers</h2><p>Voeg een kamer toe en koppel de vloerverwarmingslussen (climate-entiteiten).</p></div>`
+      : this._prefs.view === "list"
+        ? this._renderRoomList(rooms)
+        : `<div class="grid rooms">${rooms.map((r) => this._renderRoomCard(r)).join("")}</div>`;
     return `
-      <div class="summary">
-        <div class="card stat">
-          <div class="muted">Buiten</div><div class="big">${fmt(s.outdoor_temperature, 1)}<small>°C</small></div>
-        </div>
-        <div class="card stat">
-          <div class="muted">Graaddagen vandaag</div><div class="big">${fmt(s.energy?.degree_days_today, 1)}</div>
-          <div class="muted small">prognose ${fmt(s.energy?.degree_days_today_forecast, 1)}</div>
-        </div>
-        <div class="card stat">
-          <div class="muted">Bespaard totaal</div><div class="big">${fmt(s.energy?.saved_total, 1)}<small>m³</small></div>
-          <div class="muted small">${euro(s.energy?.saved_total === null || s.energy?.saved_total === undefined ? null : s.energy.saved_total * s.energy.gas_price)}</div>
-        </div>
-        <div class="card stat">
-          <div class="muted">Openhaard</div>
-          <div class="mid">${fp.configured ? (fp.active ? "🔥 Actief" : "Niet actief") : "Niet ingesteld"}</div>
-          ${fp.configured ? `<div class="muted small">${fp.minutes_today} min vandaag</div>` : ""}
-        </div>
-      </div>
+      <div class="pills">${chips}</div>
+      ${this._renderPresence()}
       <div class="bar">
         <label class="switch-label">
           <label class="switch"><input type="checkbox" data-action="master" ${s.master ? "checked" : ""} ${admin ? "" : "disabled"}><span class="slider"></span></label>
-          <span>Alle thermostaten nachtverlaging</span>
+          <span>Verlaging alle thermostaten</span>
         </label>
         <div class="spacer"></div>
-        ${admin ? '<button class="btn" data-action="add-room">+ Kamer toevoegen</button>' : ""}
+        <select class="compact" data-action="sort" aria-label="Sorteren">${sorts.map(([v, l]) => `<option value="${v}" ${this._prefs.sort === v ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <div class="segmented">
+          <button class="seg ${this._prefs.view !== "list" ? "active" : ""}" data-action="view" data-view="cards" title="Kaarten"><svg viewBox="0 0 24 24"><path d="${ICONS.cards}"/></svg></button>
+          <button class="seg ${this._prefs.view === "list" ? "active" : ""}" data-action="view" data-view="list" title="Lijst"><svg viewBox="0 0 24 24"><path d="${ICONS.list}"/></svg></button>
+        </div>
+        ${admin ? '<button class="btn" data-action="add-room">+ Kamer</button>' : ""}
       </div>
-      ${rooms ? `<div class="grid">${rooms}</div>` : `<div class="card empty"><h2>Nog geen kamers</h2><p>Voeg een kamer toe en koppel de vloerverwarmingslussen (climate-entiteiten).</p></div>`}
-    `;
+      ${body}`;
+  }
+
+  /* Home / away / vacation: automatic from the trackers, or chosen by hand. */
+  _renderPresence() {
+    const p = this._state.presence;
+    if (!p) return "";
+    const admin = this._admin;
+    const people = p.people || [];
+    const PM = {
+      home: { label: "Thuis", color: "#43a047", icon: ICONS.home },
+      away: { label: "Afwezig", color: STATUS.away.color, icon: ICONS.walk },
+      partial: { label: "Deels thuis", color: STATUS.partial.color, icon: ICONS.home },
+      vacation: { label: "Vakantie", color: STATUS.vacation.color, icon: ICONS.plane },
+    };
+    const cur = PM[p.mode] || PM.home;
+    let detail;
+    const lowered = this._state.rooms.filter((r) => (r.config.partial_offset || 0) < 0).length;
+    if (p.mode === "partial") {
+      detail = `${lowered ? `${lowered} kamer${lowered === 1 ? "" : "s"} iets kouder` : "Stel bij Schema's per kamer in wat kouder mag"} · tot er iemand anders thuiskomt (uiterlijk middernacht)`;
+      if (p.away_at) detail += ` · iedereen weg: afwezig om ${timeOf(p.away_at)}`;
+    } else if (p.partial) {
+      detail = `Iedereen weg sinds ${timeOf(p.since)} · bij thuiskomst weer deels thuis`;
+    } else if (p.source === "manual") {
+      detail = `Handmatig${p.until ? ` tot ${dateTimeLabel(p.until)}` : " tot je het terugzet"}`;
+      if (p.mode === "vacation") detail += " · opwarmen begint op tijd vóór je terugkomt";
+    } else if (p.source === "auto") {
+      const away = people.filter((x) => !x.home).length;
+      if (p.mode === "away") detail = `Iedereen weg sinds ${timeOf(p.since)}`;
+      else if (p.away_at) detail = `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`;
+      else detail = `${people.length - away} van ${people.length} thuis`;
+    } else {
+      detail = "Stel personen in onder Instellingen om automatisch te verlagen als iedereen weg is";
+    }
+    const chosen = p.partial ? "partial" : p.source === "manual" ? p.mode : p.source === "auto" ? "auto" : "";
+    const seg = (mode, label) => `<button class="seg ${chosen === mode ? "active" : ""}" data-action="presence" data-mode="${mode}" ${admin ? "" : "disabled"}>${label}</button>`;
+    return `<div class="card presence" style="--pc:${cur.color}">
+      <div class="pr-icon"><svg viewBox="0 0 24 24"><path d="${cur.icon}"/></svg></div>
+      <div class="pr-main"><div><b>${cur.label}</b>${people.length ? ` <span class="muted small">${people.map((x) => `${x.home ? "●" : "○"} ${esc(x.name)}`).join(" · ")}</span>` : ""}</div>
+        <div class="muted small">${esc(detail)}</div></div>
+      ${admin ? `<div class="pr-actions">
+        <div class="segmented small">${people.length ? seg("auto", "Automatisch") : ""}${seg("home", "Thuis")}${seg("partial", "Deels thuis")}${seg("away", "Afwezig")}${seg("vacation", "Vakantie…")}</div>
+        ${this._vacationForm ? `<div class="vac-form"><input type="datetime-local" name="vacation_until" value="${esc(this._vacationForm)}">
+          <button class="btn small" data-action="vacation-save">Vakantie tot dan</button><button class="btn text small" data-action="vacation-cancel">Annuleren</button></div>` : ""}
+      </div>` : ""}
+    </div>`;
+  }
+
+  _renderRoomCard(room) {
+    const admin = this._admin;
+    const status = STATUS[room.status] || STATUS.idle;
+    const hint = this._roomHint(room);
+    const trace = this._traces?.rooms?.[room.id];
+    const warm = ["heating", "preheating"].includes(room.status);
+    return `
+      <div class="card room ${warm ? "warm" : ""}" style="--st:${status.color}">
+        <div class="rc-head">
+          <button class="rc-name" data-action="open-room" data-room="${room.id}" title="Details">
+            ${esc(room.name)}${room.has_fireplace ? ' <span title="openhaard">🔥</span>' : ""}
+            <svg viewBox="0 0 24 24"><path d="${ICONS.chevron}"/></svg></button>
+          <span class="rc-status"><i></i>${status.label}</span>
+        </div>
+        <div class="rc-main">
+          <div class="rc-temp">
+            <span class="huge">${fmt(room.current_temperature, 1)}</span><span class="deg">°C</span>
+            ${this._humidityChip(room)}
+          </div>
+          ${room.loops.length ? `<div class="rc-target setpoint" data-room-setpoint="${room.id}">
+            <div class="muted small"><span class="sp-label">Doel nu</span></div>
+            <div class="thermo">
+              ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="-0.5" aria-label="Doeltemperatuur lager">−</button>` : ""}
+              <button class="sp-btn" data-action="edit-temp" data-kind="room" data-room="${room.id}" ${admin ? 'title="Tijdelijk: tot de volgende schakeling van het schema"' : "disabled"}>
+                <span class="sp-value">${fmt(this._pendingTemp[room.id] ?? room.target_temperature, 1)}</span><small>°C</small></button>
+              ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="0.5" aria-label="Doeltemperatuur hoger">+</button>` : ""}
+            </div>
+          </div>` : `<div class="rc-target"><div class="muted small">Airco-kamer</div><div class="muted small">${esc(AIRCO_MODE_LABEL[room.airco_control?.mode] || "")}</div></div>`}
+        </div>
+        <div class="spark">${trace ? sparkline(trace, warm ? status.color : "var(--muted)") : '<div class="spark-empty"></div>'}
+          ${hint ? `<span class="spark-hint"><svg viewBox="0 0 24 24"><path d="${hint.icon}"/></svg>${esc(hint.text)}</span>` : ""}</div>
+        <div class="rc-comfort">
+          <div><div class="rc-label"><svg viewBox="0 0 24 24"><path d="${ICONS.sofa}"/></svg>Comfort</div>
+            <div class="muted small">${this._comfortSource(room)}</div></div>
+          ${this._comfortControl(room)}
+        </div>
+        ${room.valves && room.valves.length ? this._renderValves(room) : ""}
+        ${room.aircos && room.aircos.length ? this._renderAirco(room, admin) : ""}
+        <div class="rc-foot">
+          <label class="switch small-switch" title="Verlaging voor deze kamer">
+            <input type="checkbox" data-action="room-enable" data-room="${room.id}" ${room.enabled ? "checked" : ""} ${admin ? "" : "disabled"}>
+            <span class="slider"></span></label>
+          <span class="muted small">${room.loops.length ? "Verlaging" : "Aansturing"}</span>
+          <span class="spacer"></span>
+          ${room.loops.length ? `<span class="muted small" title="Betrouwbaarheid van het geleerde kamermodel">Model ${fmt(room.model.confidence, 0)}%</span>` : ""}
+          <button class="btn text small" data-action="open-room" data-room="${room.id}">Details</button>
+        </div>
+      </div>`;
+  }
+
+  _renderRoomList(rooms) {
+    const rows = rooms
+      .map((room) => {
+        const status = STATUS[room.status] || STATUS.idle;
+        const trace = this._traces?.rooms?.[room.id];
+        return `<tr>
+          <td><button class="link" data-action="open-room" data-room="${room.id}">${esc(room.name)}</button></td>
+          <td><span class="rc-status" style="--st:${status.color}"><i></i>${status.label}</span></td>
+          <td class="num"><b>${fmt(room.current_temperature, 1, "°C")}</b></td>
+          <td class="num">${this._humidityChip(room) || "–"}</td>
+          <td class="num">${fmt(room.target_temperature, 1, "°C")}</td>
+          <td class="num">${this._comfortControl(room)}</td>
+          <td class="spark-cell">${trace ? sparkline(trace, status.color, 110, 28) : ""}</td>
+        </tr>`;
+      })
+      .join("");
+    return `<div class="card"><div class="table-wrap"><table class="room-table">
+      <thead><tr><th>Kamer</th><th>Status</th><th class="num">Nu</th><th class="num">Vocht</th><th class="num">Doel</th><th class="num">Comfort</th><th>6 uur</th></tr></thead>
+      <tbody>${rows}</tbody></table></div></div>`;
+  }
+
+  /* ----- Room detail ----- */
+  _renderRoomDetail(room) {
+    const admin = this._admin;
+    const status = STATUS[room.status] || STATUS.idle;
+    const h = room.humidity_info || {};
+    const hs = HUMIDITY[h.status];
+    const ranges = [[6, "6 u"], [24, "24 u"], [72, "3 d"], [168, "7 d"]];
+    const loops = room.loops
+      .map((l) => {
+        const own = l.own_comfort !== null && l.own_comfort !== undefined;
+        return `<div class="list-row">
+          <div class="lr-icon ${l.hvac_action === "heating" ? "on" : ""}"><svg viewBox="0 0 24 24"><path d="${ICONS.radiator}"/></svg></div>
+          <div class="lr-main"><div>${esc(l.name || l.entity_id)}</div>
+            <div class="muted small">${l.available ? `${fmt(l.current_temperature, 1, "°C")} · doel nu ${fmt(l.target_temperature, 1, "°C")}${l.hvac_action === "heating" ? " · verwarmt" : ""}` : "niet beschikbaar"}
+            · ${own ? "eigen comfort" : "volgt kamer"}${own && admin ? ` <button class="btn text small" data-action="loop-reset" data-room="${room.id}" data-entity="${esc(l.entity_id)}">volg kamer</button>` : ""}</div></div>
+          ${this._comfortControl(room, l.entity_id)}
+        </div>`;
+      })
+      .join("");
+    const sch = room.schedule;
+    const lowerText = sch.night_temp !== null ? fmt(sch.night_temp, 1, "°C") : `${fmt(sch.night_offset, 1)} °C`;
+    return `
+      <div class="detail-head">
+        <button class="icon-btn plain" data-action="close-room" aria-label="Terug"><svg viewBox="0 0 24 24"><path d="${ICONS.back}"/></svg></button>
+        <h2>${esc(room.name)}</h2>
+        <span class="rc-status" style="--st:${status.color}"><i></i>${status.label}</span>
+        <span class="spacer"></span>
+        ${admin ? `<button class="btn text" data-action="edit-room" data-room="${room.id}">Bewerken</button>` : ""}
+      </div>
+      <div class="detail-grid">
+        <div>
+          <div class="card">
+            <div class="rc-main">
+              <div class="rc-temp"><span class="huge xl">${fmt(room.current_temperature, 1)}</span><span class="deg">°C</span></div>
+              <div class="rc-target setpoint" data-room-setpoint="${room.id}">
+                <div class="muted small"><span class="sp-label">Doel nu</span></div>
+                <div class="thermo">
+                  ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="-0.5">−</button>` : ""}
+                  <button class="sp-btn" data-action="edit-temp" data-kind="room" data-room="${room.id}" ${admin ? "" : "disabled"}>
+                    <span class="sp-value">${fmt(this._pendingTemp[room.id] ?? room.target_temperature, 1)}</span><small>°C</small></button>
+                  ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="0.5">+</button>` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="facts">
+              ${room.humidity !== null && room.humidity !== undefined ? `<span><svg viewBox="0 0 24 24"><path d="${ICONS.drop}"/></svg>${fmt(room.humidity, 0)}% vocht</span>` : ""}
+              <span><svg viewBox="0 0 24 24"><path d="${ICONS.thermo}"/></svg>${fmt(this._state.outdoor_temperature, 1, "°C")} buiten</span>
+              <span><svg viewBox="0 0 24 24"><path d="${ICONS.brain}"/></svg>Model ${fmt(room.model.confidence, 0)}% · ${["", "data verzamelen", "kamer leren", "voorspellend"][room.model_status?.stage] || ""}</span>
+              ${room.valve !== null && room.valve !== undefined ? `<span><svg viewBox="0 0 24 24"><path d="${ICONS.valve}"/></svg>Klep ${fmt(room.valve, 0, "%")}</span>` : ""}
+            </div>
+            <div class="card-head"><h3>Historie</h3>
+              <div class="segmented small">${ranges.map(([v, l]) => `<button class="seg ${this._detailHours === v ? "active" : ""}" data-action="detail-hours" data-hours="${v}">${l}</button>`).join("")}</div></div>
+            <div class="chart" id="room-history">${this._detailTrace ? "" : '<div class="spinner"></div>'}</div>
+          </div>
+          <div class="card">
+            <h3>Vocht &amp; schimmelrisico</h3>
+            ${room.humidity === null || room.humidity === undefined
+              ? `<p class="muted small">Geen vochtigheid bekend. Koppel een vochtsensor via <i>Bewerken</i>, of gebruik thermostaten die <code>current_humidity</code> doorgeven.</p>`
+              : `<div class="tiles">
+                <div class="tile"><div class="muted small">Luchtvochtigheid</div><div class="mid">${fmt(room.humidity, 0)}<small>%</small></div><div class="muted small">comfort 40 – 60 %</div></div>
+                <div class="tile"><div class="muted small">Dauwpunt</div><div class="mid">${fmt(h.dew_point, 1)}<small>°C</small></div><div class="muted small">condens op oppervlakken kouder dan dit</div></div>
+                <div class="tile ${["risk", "mold"].includes(h.status) ? "warn" : ""}"><div class="muted small">Koudste muur (geschat)</div><div class="mid">${fmt(h.surface_humidity, 0)}<small>%</small></div>
+                  <div class="muted small">bij ${fmt(h.wall_temperature, 1, "°C")} wandtemperatuur</div></div>
+              </div>
+              <p class="small"><span class="hum" style="--hum:${hs?.color}">${esc(hs?.label || "")}</span> <span class="muted">${esc(hs?.text || "")}</span></p>
+              ${this._renderVentilation(room)}
+              <p class="muted small">De wandtemperatuur is geschat met een temperatuurfactor van 0,7 (gemiddelde buitenmuur of hoek). Schimmel kan groeien als de vochtigheid aan het oppervlak dagenlang boven 80 % ligt.
+              Bron: ${h.source === "sensor" ? "vochtsensor" : "thermostaat"}.</p>`}
+          </div>
+        </div>
+        <div>
+          <div class="card">
+            <div class="card-head"><h3>Comforttemperatuur</h3>${this._comfortControl(room, null, false)}</div>
+            <p class="muted small">De temperatuur waarop de kamer staat als hij niet verlaagd is (${this._comfortSource(room)}). Een wijziging wordt direct op de thermostaten gezet;
+              tijdens de verlaging gaat de verlaging mee en geldt de nieuwe waarde vanaf het opwarmen.</p>
+            ${room.loops.length > 1 ? `<h3 class="sub">Per thermostaat</h3>` : ""}
+            ${loops}
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Schema vandaag</h3><button class="btn text small" data-action="goto-schedules">Wijzigen</button></div>
+            ${dayBar(room, this._state)}
+            <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.moon}"/></svg></div>
+              <div class="lr-main"><div>${sch.periods && sch.periods.length ? "Buiten de comfortblokken" : `Verlaging ${sch.night_start} – ${sch.optimum_start ? sch.comfort_time : sch.night_end}`}</div>
+              <div class="muted small">${sch.night_temp !== null ? "vaste temperatuur" : "ten opzichte van comfort"}${room.enabled && this._state.master ? "" : " · nu uitgeschakeld"}</div></div><b>${lowerText}</b></div>
+            <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.clock}"/></svg></div>
+              <div class="lr-main"><div>Optimum start</div><div class="muted small">${sch.optimum_start ? `${room.preheat.method === "model" ? "geleerd model" : "veilige fallback"}${room.preheat.lead_minutes !== null ? `, ${minutesText(room.preheat.lead_minutes)} opwarmen` : ""}` : "uit"}</div></div>
+              <b>${sch.optimum_start && room.preheat.next_heating_start ? timeOf(room.preheat.next_heating_start) : "–"}</b></div>
+            <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.walk}"/></svg></div>
+              <div class="lr-main"><div>Deels thuis</div><div class="muted small">${(room.config.partial_offset || 0) < 0 ? "iets kouder met de knop Deels thuis" : "blijft op comfort"} · iedereen weg: ${fmt(this._state.settings.away_offset, 1)} °C</div></div>
+              <b>${(room.config.partial_offset || 0) < 0 ? `${fmt(room.config.partial_offset, 1)} °C` : "–"}</b></div>
+            <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.power}"/></svg></div>
+              <div class="lr-main"><div>Verlaging voor deze kamer</div><div class="muted small">${this._state.master ? "" : "staat uit voor alle thermostaten · "}HA Climate verlaagt deze kamer volgens het schema</div></div>
+              <label class="switch"><input type="checkbox" data-action="room-enable" data-room="${room.id}" ${room.enabled ? "checked" : ""} ${admin ? "" : "disabled"}><span class="slider"></span></label></div>
+          </div>
+          ${room.loops.length ? this._renderSetbackCheck(room) : ""}
+          ${room.aircos && room.aircos.length ? `<div class="card">${this._renderAirco(room, admin)}</div>` : ""}
+          <div class="card">
+            <h3>Model</h3>
+            <div class="info">
+              <div><span class="muted">Afkoelen nu</span><b>${fmt(room.model.cooling_rate, 2, "°C/u")}</b></div>
+              <div><span class="muted">Opwarmen nu</span><b>${fmt(room.model.heating_rate, 2, "°C/u")}</b></div>
+              <div><span class="muted">Meetpunten</span><b>${room.model.observations ?? 0}</b></div>
+              <div><span class="muted">Betrouwbaarheid</span>${this._confidenceBar(room.model.confidence)}</div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  /* Is the setback worth it in this room? From the learned model and the gas of the last days. */
+  _renderSetbackCheck(room) {
+    const r = this._advice?.rooms?.find((x) => x.room_id === room.id);
+    const c = r?.setback_check;
+    if (!this._advice) return `<div class="card"><h3>Loont de verlaging?</h3><div class="spinner"></div></div>`;
+    if (!c) return `<div class="card"><h3>Loont de verlaging?</h3><p class="muted small">Nog niet te berekenen: er is een baseline en buitentemperatuur nodig.</p></div>`;
+    const slow = c.reheat_hours >= 0.5 * c.window_hours;
+    const total = Math.max(0.01, c.window_hours);
+    const offPct = Math.min(100, (c.off_hours / total) * 100);
+    const reheatPct = Math.min(100 - offPct, (c.reheat_hours / total) * 100);
+    const advice = {
+      worth: "Deze verlaging levert duidelijk wat op.",
+      fair: "Levert iets op. Eerder beginnen of dieper verlagen helpt hier alleen als de kamer ook echt verder afkoelt.",
+      little: slow
+        ? "Deze kamer is te traag: hij koelt nauwelijks af en het opwarmen kost bijna de hele verlaging. Overweeg de verlaging hier uit te zetten, of alleen te verlagen als je lang weg bent."
+        : "Levert weinig op: de kamer koelt nauwelijks af. Overweeg de verlaging hier uit te zetten.",
+      off: "De verlaging staat uit voor deze kamer. Hieronder wat hij zou opleveren.",
+      unknown: "Nog geen bedrag: de baseline is nog niet bekend.",
+    }[c.verdict];
+    return `<div class="card">
+      <div class="card-head"><h3>Loont de verlaging?</h3>${setbackVerdictChip(c)}</div>
+      <div class="sb-bar" title="Verlaagd venster van ${fmt(c.window_hours, 1)} uur">
+        <span class="sb-off" style="width:${offPct}%">${offPct > 22 ? `uit ${fmt(c.off_hours, 1)} u` : ""}</span>
+        <span class="sb-heat" style="width:${reheatPct}%">${reheatPct > 22 ? `opwarmen ${fmt(c.reheat_hours, 1)} u` : ""}</span>
+      </div>
+      <div class="info">
+        <div><span class="muted">Koelt af</span><b>${fmt(c.drop, 1, "°C")}</b><span class="muted small">van ${fmt(Math.abs(c.offset), 1)} °C ingesteld</span></div>
+        <div><span class="muted">Verwarming uit</span><b>${fmt(c.off_hours, 1)} u</b><span class="muted small">van ${fmt(c.window_hours, 1)} u verlaagd</span></div>
+        <div><span class="muted">Opwarmen</span><b>${fmt(c.reheat_hours, 1)} u</b></div>
+        <div><span class="muted">Levert op</span><b>${c.eur_month === null ? "–" : `${euro(c.eur_month)} / mnd`}</b><span class="muted small">${c.m3_month === null ? "" : fmt(c.m3_month, 1, "m³")}</span></div>
+      </div>
+      <p class="muted small">${esc(advice)}${c.estimated_model ? " (Nog geen geleerd model: gerekend met een gemiddelde vloerverwarmingskamer.)" : ""}
+        Verlagen kost nooit extra warmte: elk uur dat de kamer koeler is lekt er minder weg. Maar bij een trage kamer is dat verschil klein,
+        en bij een warmtepomp of een ketel die lang op hoge temperatuur opwarmt kan het rendement het voordeel opeten.</p>
+    </div>`;
+  }
+
+  /* Does airing dry the room? Compares the water in the air inside and outside. */
+  _renderVentilation(room) {
+    const v = room.humidity_info?.ventilation;
+    if (!v) {
+      return this._state.outdoor_humidity === null || this._state.outdoor_humidity === undefined
+        ? '<p class="muted small">Tip: stel onder Instellingen → Meters een buitenluchtvochtigheid-sensor in; dan zie je hier of luchten deze kamer droger maakt.</p>'
+        : "";
+    }
+    const V = {
+      dries: { color: "#43a047", title: "Luchten maakt de kamer droger", text: `Buitenlucht wordt binnen ongeveer ${fmt(v.after, 0)} % als hij opwarmt tot ${fmt(room.current_temperature, 1, "°C")}. Kort en krachtig luchten (5–10 min, ramen tegen elkaar open) haalt vocht weg zonder de muren af te koelen.` },
+      neutral: { color: "#9e9e9e", title: "Luchten verandert weinig aan het vocht", text: `Opgewarmde buitenlucht wordt ongeveer ${fmt(v.after, 0)} %, bijna gelijk aan nu. Luchten voor frisse lucht kan, maar droogt de kamer nauwelijks.` },
+      wetter: { color: "#29b6f6", title: "Luchten maakt de kamer vochtiger", text: `Buitenlucht bevat meer water dan binnen (opgewarmd ongeveer ${fmt(v.after, 0)} %). Luchten kun je nu beter kort houden; ontvochtigen werkt beter.` },
+    }[v.verdict];
+    return `<div class="list-row"><div class="lr-icon" style="background:color-mix(in srgb, ${V.color} 18%, transparent)"><svg viewBox="0 0 24 24" style="fill:${V.color}"><path d="${ICONS.wind}"/></svg></div>
+      <div class="lr-main"><div><b>${V.title}</b></div><div class="muted small">${V.text}</div>
+      <div class="muted small">Water in de lucht: binnen ${fmt(v.indoor_abs, 1)} g/m³ · buiten ${fmt(v.outdoor_abs, 1)} g/m³ (${fmt(this._state.outdoor_humidity, 0, "%")} bij ${fmt(this._state.outdoor_temperature, 1, "°C")})</div></div></div>`;
+  }
+
+  _renderRoomHistory() {
+    const el = this.shadowRoot.getElementById("room-history");
+    if (!el || !this._detailTrace) return;
+    const t = this._detailTrace;
+    const r = t.rooms?.[this._detail];
+    if (!r || !t.times.length) {
+      el.innerHTML = '<p class="muted small">Geen historie gevonden in de recorder.</p>';
+      return;
+    }
+    const panels = [
+      {
+        title: "Temperatuur (°C)", height: 170, digits: 1,
+        lines: [
+          { name: "Temperatuur", values: r.temperature, color: "var(--primary-text-color)", width: 2 },
+          { name: "Doel", values: r.target, color: "#43a047", dashed: true, step: true },
+        ],
+        bars: { name: "Verwarmen", values: r.heating, color: STATUS.heating.color },
+      },
+    ];
+    if (r.humidity && r.humidity.length) {
+      const humVals = [...r.humidity, ...(t.outdoor_humidity || [])].filter((v) => v !== null && v !== undefined);
+      const humMax = Math.max(80, Math.ceil(Math.max(0, ...humVals) / 20) * 20);
+      const humMin = Math.min(20, Math.floor(Math.min(100, ...humVals) / 20) * 20);
+      panels.push({ title: "Vochtigheid (%)", height: 80, digits: 0, band: [40, 60], min: humMin, max: humMax,
+        lines: [
+          { name: "Vocht", values: r.humidity, color: "#29b6f6", width: 1.6 },
+          ...(t.outdoor_humidity && t.outdoor_humidity.some((v) => v !== null)
+            ? [{ name: "Vocht buiten", values: t.outdoor_humidity, color: "#90a4ae", width: 1.2, dashed: true }] : []),
+        ] });
+    }
+    if (t.outdoor && t.outdoor.some((v) => v !== null)) {
+      panels.push({ title: "Buiten (°C)", height: 70, digits: 1, lines: [{ name: "Buiten", values: t.outdoor, color: "#90a4ae", width: 1.6 }] });
+    }
+    el.innerHTML = historyChart({ width: el.clientWidth || 600, times: t.times, hours: this._detailHours, panels });
+    this._bindCharts();
+  }
+
+  /* ----- Comfort temperatures (all rooms) ----- */
+  _renderComfortOverview() {
+    const admin = this._admin;
+    const rows = this._state.rooms
+      .map((room) => {
+        const multi = room.loops.length > 1;
+        const loopRows = multi
+          ? room.loops
+              .map((l) => `<div class="co-loop"><span class="muted">${esc(l.name || l.entity_id)}${l.own_comfort !== null && l.own_comfort !== undefined ? "" : " · volgt kamer"}</span>${this._comfortControl(room, l.entity_id)}</div>`)
+              .join("")
+          : "";
+        return `<div class="co-room">
+          <div class="co-head"><div><b>${esc(room.name)}</b><div class="muted small">${this._comfortSource(room)} · nu ${fmt(room.current_temperature, 1, "°C")}</div></div>
+            ${this._comfortControl(room)}</div>
+          ${multi ? `<details class="co-loops"><summary>${room.loops.length} thermostaten</summary>${loopRows}</details>` : ""}
+        </div>`;
+      })
+      .join("");
+    return `<div class="card comfort-card">
+      <div class="card-head"><div><h3>Comforttemperaturen</h3>
+        <div class="muted small">Waarop elke kamer staat als hij niet verlaagd is. Wordt direct op de thermostaten gezet.</div></div>
+        ${admin ? `<div class="shift-all"><span class="muted small">Alle kamers</span>
+          <button class="btn tonal" data-action="comfort-shift" data-delta="-0.5">−0,5 °C</button>
+          <button class="btn tonal" data-action="comfort-shift" data-delta="0.5">+0,5 °C</button></div>` : ""}
+      </div>
+      <div class="co-grid">${rows}</div>
+    </div>`;
+  }
+
+  _renderDayOverview() {
+    const rooms = this._state.rooms;
+    if (!rooms.length) return "";
+    return `<div class="card">
+      <h3>Vandaag per kamer</h3>
+      <div class="day-overview">${rooms.map((r) => `<div class="do-row"><span class="do-name">${esc(r.name)}</span>${dayBar(r, this._state, false)}</div>`).join("")}</div>
+      <div class="legend"><span><i style="background:var(--comfort-c)"></i>Comfort</span><span><i style="background:var(--lowered-c)"></i>Verlaagd</span>
+        <span><i style="background:#ffa726"></i>Optimum start</span><span><i class="line" style="background:var(--accent)"></i>Nu</span></div>
+    </div>`;
   }
 
   _renderValves(room) {
@@ -502,8 +955,18 @@ class HaClimatePanel extends HTMLElement {
       .join("");
     const mode = room.aircos.find((a) => a.available)?.hvac_mode;
     const btn = (m, label) => `<button class="seg ${mode === (m === "boost" ? "heat" : m) ? "active" : ""}" data-action="airco-mode" data-room="${room.id}" data-mode="${m}" ${admin ? "" : "disabled"}>${label}</button>`;
+    const ac = room.airco_control || { mode: "manual" };
+    const controlled = ac.mode !== "manual";
+    const presenceRow = controlled ? `<div class="airco-ctl">
+        <span class="muted small">${esc(AIRCO_MODE_LABEL[ac.mode])}${ac.until ? ` · aan tot ${timeOf(ac.until)}` : ""}${ac.occupied === true ? " · iemand aanwezig" : ""}</span>
+        ${admin ? (ac.until || ac.on
+          ? `<button class="btn text small" data-action="airco-presence" data-room="${room.id}" data-hours="0">Uit</button>`
+          : "")
+          + `<button class="btn tonal small" data-action="airco-presence" data-room="${room.id}" data-hours="${ac.boost_hours}">Ik ben er · ${fmt(ac.boost_hours, ac.boost_hours % 1 ? 1 : 0)} u</button>` : ""}
+      </div>` : "";
     return `<div class="airco">
-      <div class="airco-head"><span class="airco-title">❄ Airco ${room.airco_active ? '<span class="chip" style="--chip:#29b6f6">actief · niet in model</span>' : ""}</span>
+      ${presenceRow}
+      <div class="airco-head"><span class="airco-title">❄ Airco ${room.airco_active && room.loops.length ? '<span class="chip" style="--chip:#29b6f6">actief · niet in model</span>' : ""}</span>
         ${admin && room.aircos.some((a) => a.available) ? `<span class="thermo small" data-airco-setpoint="${room.id}">
           <button class="step-btn" data-action="airco-temp" data-room="${room.id}" data-delta="-0.5" aria-label="Airco lager">−</button>
           <button class="sp-btn" data-action="edit-temp" data-kind="airco" data-room="${room.id}" title="Klik om een temperatuur in te typen">
@@ -560,7 +1023,8 @@ class HaClimatePanel extends HTMLElement {
           <label class="field"><span>Vloerverwarmingslussen</span>
             <input id="climate-filter" type="search" placeholder="Zoeken…"></label>
           <div class="checklist" id="climate-list">${list || '<p class="muted">Geen climate-entiteiten gevonden.</p>'}</div>
-          <label class="field"><span>Airco's (koelen / snel bijverwarmen) – optioneel</span></label>
+          <p class="muted small">Een kamer met alleen een airco (bijv. zolder of kantoor)? Laat de lussen leeg en kies hieronder de airco.</p>
+          <label class="field"><span>Airco's – optioneel</span></label>
           <div class="checklist short" id="airco-list">${climates
             .map((c) => {
               const used = usedElsewhere.has(c.id);
@@ -569,7 +1033,26 @@ class HaClimatePanel extends HTMLElement {
                 <span>${esc(c.name)}<br><small class="muted">${esc(c.id)}${used ? " · in andere kamer" : ""}</small></span></label>`;
             })
             .join("")}</div>
-          <p class="muted small">Airco's doen niet mee met nachtverlaging, schema's of optimum start. Als een airco verwarmt of koelt, wordt die periode uitgesloten van het vloerverwarmingsmodel.</p>
+          <label class="field"><span>Airco aansturen</span>
+            <select id="airco-mode">
+              ${Object.entries(AIRCO_MODE_LABEL).map(([v, l]) => `<option value="${v}" ${(room.config?.airco_mode || "manual") === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select></label>
+          <p class="muted small"><b>Handmatig</b>: HA Climate zet de airco niet aan (wel uit als iedereen weg is, zie Instellingen).
+            <b>Volgens schema</b>: verwarmt naar de comforttemperatuur tijdens de comfortperiodes van het schema (30 min vooraf), daarbuiten uit.
+            <b>Bij aanwezigheid</b>: aan zolang er iemand is (bewegingssensor) of na <i>Ik ben er</i>; uit als er een tijd niemand is.
+            Met de hand aangezet gaat hij ook vanzelf weer uit. Alleen verwarmen in het stookseizoen; koelen blijft handmatig.</p>
+          <div class="form-grid">
+            <label class="field"><span>Uit na zoveel min zonder beweging</span><input id="occupancy-timeout" type="number" min="1" max="720" value="${room.config?.occupancy_timeout ?? 30}"></label>
+            <label class="field"><span>“Ik ben er” / met de hand aan: uren</span><input id="airco-boost" type="number" step="0.5" min="0.5" max="24" value="${room.config?.airco_boost ?? 2}"></label>
+          </div>
+          <label class="field"><span>Aanwezigheidssensoren – optioneel</span></label>
+          <div class="checklist short" id="occupancy-list">${this._entities((x) => x.entity_id.startsWith("binary_sensor.") && ["motion", "occupancy", "presence", "door", "opening"].includes(x.attributes.device_class))
+            .sort((a, b) => Number(matches(b)) - Number(matches(a)) || a.name.localeCompare(b.name))
+            .map((c) => `<label class="check" data-name="${esc(c.name.toLowerCase())} ${esc(c.id)}">
+                <input type="checkbox" name="occupancy" value="${esc(c.id)}" ${(room.config?.occupancy_sensors || []).includes(c.id) ? "checked" : ""}>
+                <span>${esc(c.name)}<br><small class="muted">${esc(c.id)} · ${esc(this._hass.states[c.id]?.state ?? "–")}</small></span></label>`)
+            .join("") || '<p class="muted small">Geen bewegings- of aanwezigheidssensoren gevonden. Zonder sensor werkt “Ik ben er”.</p>'}</div>
+          <p class="muted small">Als een airco verwarmt of koelt in een kamer met vloerverwarming, wordt die periode uitgesloten van het vloerverwarmingsmodel.</p>
           <label class="field"><span>Klepstand / stelgraad-sensoren (%) – optioneel</span></label>
           <div class="checklist short" id="valve-list">${valveSensors.length ? valveSensors
             .map((c) => {
@@ -581,6 +1064,15 @@ class HaClimatePanel extends HTMLElement {
             })
             .join("") : '<p class="muted small">Geen klepstand-sensoren gevonden (sensor met eenheid % of met stelgrootte/klep in de naam).</p>'}</div>
           <p class="muted small">Bijv. KNX- of vloerverwarmingsactoren (0–100 %). Indien gekoppeld gebruikt HA Climate de gemiddelde klepopening voor het stookpercentage en het thermische model (opwarmsnelheid).</p>
+          <label class="field"><span>Vochtsensoren (%) – optioneel</span></label>
+          <div class="checklist short" id="humidity-list">${this._entities((s) => s.entity_id.startsWith("sensor.") && s.attributes.device_class === "humidity")
+            .sort((a, b) => Number(matches(b)) - Number(matches(a)) || a.name.localeCompare(b.name))
+            .map((c) => `<label class="check" data-name="${esc(c.name.toLowerCase())} ${esc(c.id)}">
+                <input type="checkbox" name="humidity" value="${esc(c.id)}" ${(room.config?.humidity_sensors || []).includes(c.id) ? "checked" : ""}>
+                <span>${esc(c.name)}<br><small class="muted">${esc(c.id)} · ${esc(this._hass.states[c.id]?.state ?? "–")} %</small></span></label>`)
+            .join("") || '<p class="muted small">Geen sensoren met device_class humidity gevonden.</p>'}</div>
+          <p class="muted small">Zonder vochtsensor gebruikt HA Climate de vochtigheid van de thermostaten (als die dat doorgeven). Met vocht en buitentemperatuur
+            schat HA Climate het dauwpunt en het schimmelrisico aan de koudste muur.</p>
           <p class="muted small">De schema's (dag-/nachttemperatuur, tijden, optimum start) stel je in op het tabblad Schema's.</p>
           <div class="actions">
             <button class="btn text" data-action="close-dialog">Annuleren</button>
@@ -1101,6 +1593,7 @@ class HaClimatePanel extends HTMLElement {
         <td>${fmt(r.measured, 1, "°C")}</td>
         <td>${r.share !== null && r.share !== undefined ? fmt(r.share * 100, 0, "%") : "–"}</td>
         <td>${fmt(r.night_drop, 1, "°C")}${r.estimated_model ? ' <span class="muted small">(aanname)</span>' : ""}</td>
+        <td>${setbackVerdictChip(r.setback_check)}</td>
       </tr>`)
       .join("");
     return `
@@ -1118,7 +1611,7 @@ class HaClimatePanel extends HTMLElement {
       <div class="card">
         <h3>Per kamer – afgelopen ${basis.days} dagen</h3>
         <div class="table-wrap"><table class="ranking">
-          <thead><tr><th>Kamer</th><th>Overdag ingesteld</th><th>'s Nachts ingesteld</th><th>Gemeten</th><th>Aandeel gas</th><th>Afkoeling per nacht</th></tr></thead>
+          <thead><tr><th>Kamer</th><th>Overdag ingesteld</th><th>'s Nachts ingesteld</th><th>Gemeten</th><th>Aandeel gas</th><th>Afkoeling per nacht</th><th>Verlaging levert</th></tr></thead>
           <tbody>${rooms}</tbody></table></div>
         <p class="muted small">Ingestelde en gemeten temperaturen komen uit de recorder (tijdgewogen gemiddelde). Het aandeel gas is geschat uit het aantal lussen
           en het verschil tussen binnen en buiten. De afkoeling per nacht volgt uit het geleerde model van de kamer; zonder model wordt een gemiddelde
@@ -1190,7 +1683,7 @@ class HaClimatePanel extends HTMLElement {
               <option value="blocks" ${blocks ? "selected" : ""}>Comfortblokken – daarbuiten verlaagd</option>
             </select></label>
           <div class="form-grid">
-            <label class="field"><span>Dagtemperatuur</span>
+            <label class="field"><span>Comforttemperatuur (dag)</span>
               <input name="day_temp" type="number" step="0.5" min="5" max="30" value="${c.day_temp ?? ""}" placeholder="huidige stand" ${dis}></label>
             <label class="field"><span data-lowered-label>${blocks ? "Buiten de blokken" : "Nacht"}</span>
               <select name="night_mode" ${dis}>
@@ -1202,6 +1695,9 @@ class HaClimatePanel extends HTMLElement {
             <label class="field ${absolute ? "hidden" : ""}" data-show="offset"><span>Verlaging (°C)</span>
               <input name="night_offset" type="number" step="0.5" min="-10" max="0" value="${global ? sch.night_offset : c.night_offset ?? sch.night_offset}" ${dis}></label>
           </div>
+          <label class="field partial-field"><span>Bij “Deels thuis” (°C)</span>
+            <input name="partial_offset" type="number" step="0.5" min="-5" max="0" value="${c.partial_offset ?? 0}" ${dis}>
+            <small>0 = blijft op comfort. Bijv. −1 voor de woonkamer als je alleen thuis bent en boven werkt (knop op Kamers).</small></label>
           <div class="sched-section ${blocks ? "" : "hidden"}" data-sched="blocks">
             <p class="muted small">Alleen binnen deze blokken staat de kamer op dagtemperatuur; daarbuiten verlaagd zoals hierboven.
               Met optimum start begint het opwarmen vóór elk blok precies op tijd.</p>
@@ -1233,7 +1729,7 @@ class HaClimatePanel extends HTMLElement {
         </form>`;
       })
       .join("");
-    return `<p class="muted intro">Stel per kamer de dag- en nachttemperatuur in. Met <b>optimum start</b> berekent HA Climate met het geleerde opwarmmodel
+    return `${this._renderComfortOverview()}${this._renderDayOverview()}<p class="muted intro">Stel per kamer de dag- en nachttemperatuur in. Met <b>optimum start</b> berekent HA Climate met het geleerde opwarmmodel
       (huidige binnen- en buitentemperatuur) wanneer de verwarming moet starten. Zolang de betrouwbaarheid onder 50% ligt wordt een veilige,
       vroegere start gebruikt (0,5 °C per uur).</p><div class="grid wide">${cards}</div>`;
   }
@@ -1337,7 +1833,10 @@ class HaClimatePanel extends HTMLElement {
           <div class="form-grid">
             <label class="field"><span>Buitentemperatuur</span><select name="outdoor_sensor" ${dis}>${this._options(temps, st.outdoor_sensor)}</select></label>
             <label class="field"><span>Gasmeter (m³)</span><select name="gas_sensor" ${dis}>${this._options(gas, st.gas_sensor)}</select></label>
+            <label class="field"><span>Buitenluchtvochtigheid (optioneel)</span><select name="outdoor_humidity_sensor" ${dis}>${this._options(
+              this._entities((x) => x.entity_id.startsWith("sensor.") && x.attributes.device_class === "humidity"), st.outdoor_humidity_sensor, true)}</select></label>
           </div>
+          <p class="muted small">Met de buitenluchtvochtigheid laat HA Climate per kamer zien of luchten de kamer droger maakt.</p>
         </section>
         <section class="card">
           <h3>2 · Gasprijs</h3>
@@ -1361,6 +1860,27 @@ class HaClimatePanel extends HTMLElement {
             <label class="field"><span>Verlaging (°C)</span><input name="night_offset" type="number" step="0.5" min="-10" max="0" value="${st.night_offset}" ${dis}></label>
           </div>
           <p class="muted small">Geldt voor alle kamers. Per kamer afwijken of optimum start aanzetten doe je op het tabblad Schema's.</p>
+        </section>
+        <section class="card">
+          <h3>Afwezig &amp; vakantie</h3>
+          <p class="muted small">Kies de personen (of trackers) van het huishouden. Zijn ze allemaal langer dan de wachttijd weg, dan gaat de verwarming lager;
+            komt er iemand thuis, dan meteen terug naar comfort. Een tracker zonder status telt als thuis.
+            Met de knop <i>Deels thuis</i> (tabblad Kamers) worden kamers waar je bij <i>Schema's</i> "Deels thuis" invult iets kouder,
+            tot er iemand anders thuiskomt (uiterlijk middernacht). Zonder personen kun je
+            <i>Afwezig</i> en <i>Vakantie</i> met de hand kiezen op het tabblad Kamers.</p>
+          <div class="checklist short" id="away-list">${this._entities((x) => /^(person|device_tracker)\./.test(x.entity_id))
+            .map((c) => `<label class="check"><input type="checkbox" name="away_entity" value="${esc(c.id)}" ${(st.away_entities || []).includes(c.id) ? "checked" : ""} ${dis}>
+              <span>${esc(c.name)}<br><small class="muted">${esc(c.id)} · ${esc(this._hass.states[c.id]?.state ?? "–")}</small></span></label>`)
+            .join("") || '<p class="muted small">Geen person- of device_tracker-entiteiten gevonden.</p>'}</div>
+          <div class="form-grid">
+            <label class="field"><span>Wachttijd (min) voor verlagen</span><input name="away_delay" type="number" min="0" max="1440" value="${st.away_delay}" ${dis}></label>
+            <label class="field"><span>Verlaging bij afwezig (°C)</span><input name="away_offset" type="number" step="0.5" min="-10" max="0" value="${st.away_offset}" ${dis}></label>
+            <label class="field"><span>Temperatuur bij vakantie (°C)</span><input name="vacation_temp" type="number" step="0.5" min="5" max="25" value="${st.vacation_temp}" ${dis}></label>
+          </div>
+          <label class="check inline"><input type="checkbox" name="away_aircos_off" ${st.away_aircos_off !== false ? "checked" : ""} ${dis}>
+            <span>Airco's uitzetten als iedereen weg is</span></label>
+          <p class="muted small">Met de wachttijd (bijv. 60 min) verlaagt een rondje met de hond niets. Vloerverwarming reageert traag: korte afwezigheid levert weinig op,
+            een werkdag wel. Bij vakantie begint het opwarmen op tijd vóór de terugkomst (zoals optimum start).</p>
         </section>
         <section class="card">
           <h3>4 · Besparing meten</h3>
@@ -1418,6 +1938,7 @@ class HaClimatePanel extends HTMLElement {
     const root = this.shadowRoot;
     root.querySelectorAll("[data-tab]").forEach((el) =>
       el.addEventListener("click", async () => {
+        if (el.dataset.tab === "rooms" && this._tab === "rooms") this._detail = null;
         this._tab = el.dataset.tab;
         this._saveTab();
         this._dirty = false;
@@ -1470,7 +1991,7 @@ class HaClimatePanel extends HTMLElement {
     const filter = root.getElementById("climate-filter");
     filter?.addEventListener("input", () => {
       const q = filter.value.toLowerCase();
-      root.querySelectorAll("#climate-list .check, #airco-list .check, #valve-list .check").forEach((el) => {
+      root.querySelectorAll("#climate-list .check, #airco-list .check, #valve-list .check, #humidity-list .check, #occupancy-list .check").forEach((el) => {
         el.style.display = el.dataset.name.includes(q) ? "" : "none";
       });
     });
@@ -1498,7 +2019,98 @@ class HaClimatePanel extends HTMLElement {
     const s = this._state;
     switch (action) {
       case "refresh":
+        this._tracesAt = 0;
         await this._refresh();
+        if (this._detail) this._loadDetailTrace();
+        break;
+      case "open-room":
+        this._detail = el.dataset.room;
+        this._detailTrace = null;
+        this._tab = "rooms";
+        this._render();
+        this.scrollIntoView?.({ block: "start" });
+        if (!this._advice) this._loadAdvice().then(() => this._tab === "rooms" && this._detail && !this._editing && this._render());
+        await this._loadDetailTrace();
+        break;
+      case "close-room":
+        this._detail = null;
+        this._detailTrace = null;
+        this._render();
+        break;
+      case "detail-hours":
+        this._detailHours = Number(el.dataset.hours);
+        this._detailTrace = null;
+        this._render();
+        await this._loadDetailTrace();
+        break;
+      case "goto-schedules":
+        this._tab = "schedules";
+        this._saveTab();
+        this._render();
+        break;
+      case "presence": {
+        const mode = el.dataset.mode;
+        if (mode === "vacation") {
+          const d = new Date(Date.now() + 7 * 86400000);
+          d.setHours(17, 0, 0, 0);
+          const pad = (n) => String(n).padStart(2, "0");
+          this._vacationForm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T17:00`;
+          this._render();
+          break;
+        }
+        const labels = {
+          auto: "Aanwezigheid: automatisch",
+          home: "Thuis: alles op comfort",
+          away: "Afwezig: verlaagd tot je terug bent",
+          partial: "Deels thuis: tot er iemand anders thuiskomt",
+        };
+        await this._call({ type: "ha_climate/presence/set", mode }, labels[mode]);
+        break;
+      }
+      case "vacation-cancel":
+        this._vacationForm = null;
+        this._render();
+        break;
+      case "vacation-save": {
+        const value = this.shadowRoot.querySelector('[name="vacation_until"]')?.value;
+        if (!value) break;
+        const res = await this._call({ type: "ha_climate/presence/set", mode: "vacation", until: value }, `Vakantie tot ${value.replace("T", " ")}`);
+        if (res) {
+          this._vacationForm = null;
+          this._render();
+        }
+        break;
+      }
+      case "airco-presence": {
+        const hours = Number(el.dataset.hours);
+        await this._call({ type: "ha_climate/airco/presence", room_id: el.dataset.room, hours }, hours > 0 ? `Airco aan voor ${fmt(hours, hours % 1 ? 1 : 0)} uur` : "Airco uit");
+        break;
+      }
+      case "sort":
+        this._prefs.sort = el.value;
+        this._savePrefs();
+        this._render();
+        break;
+      case "view":
+        this._prefs.view = el.dataset.view;
+        this._savePrefs();
+        this._render();
+        break;
+      case "comfort-step":
+        this._stepComfort(el.dataset.room, el.dataset.entity || null, Number(el.dataset.delta));
+        break;
+      case "comfort-shift": {
+        const delta = Number(el.dataset.delta);
+        const text = `${delta > 0 ? "+" : "−"}${fmt(Math.abs(delta), 1)} °C`;
+        if (!confirm(`Comforttemperatuur van alle kamers ${text}?`)) break;
+        await this._call({ type: "ha_climate/comfort/shift", delta }, `Alle kamers ${text}`);
+        break;
+      }
+      case "loop-reset":
+        await this._call(
+          { type: "ha_climate/comfort/set", room_id: el.dataset.room, loop_temps: { [el.dataset.entity]: null } },
+          "Thermostaat volgt de kamer weer"
+        );
         break;
       case "master":
         await this._call({ type: "ha_climate/master/set", enabled: el.checked }, el.checked ? "Nachtverlaging ingeschakeld" : "Nachtverlaging uitgeschakeld");
@@ -1589,6 +2201,18 @@ class HaClimatePanel extends HTMLElement {
         const tip = this._advice?.tips.find((t) => t.id === el.dataset.tip);
         const act = tip?.action;
         if (!act) break;
+        if (act.kind === "comfort_shift") {
+          const names = act.room_ids ? s.rooms.filter((r) => act.room_ids.includes(r.id)).map((r) => r.name).join(", ") : "alle kamers";
+          const text = `${act.delta > 0 ? "+" : "−"}${fmt(Math.abs(act.delta), 1)} °C`;
+          if (!confirm(`Comforttemperatuur ${text} voor ${names}?`)) break;
+          const msg = { type: "ha_climate/comfort/shift", delta: act.delta };
+          if (act.room_ids) msg.room_ids = act.room_ids;
+          if (await this._call(msg, `Comforttemperatuur ${text} (${names})`)) {
+            await this._loadAdvice(true);
+            this._render();
+          }
+          break;
+        }
         const what = act.master === false ? "nachtverlaging uit" : `${fmt(act.night_offset, 1, "°C")}, ${act.night_start}–${act.night_end}`;
         if (!confirm(`Nachtverlaging terugzetten naar: ${what}?`)) break;
         if (act.master !== false) {
@@ -1638,9 +2262,12 @@ class HaClimatePanel extends HTMLElement {
     const room = this._state.rooms.find((r) => r.id === roomId);
     if (!room || !this._admin) return;
     const airco = kind === "airco";
-    const current = airco
-      ? this._pendingAirco[roomId] ?? room.aircos.find((a) => a.available)?.target_temperature
-      : this._pendingTemp[roomId] ?? room.target_temperature;
+    const entityId = button.dataset.entity || null;
+    const current = kind === "comfort" || kind === "loop"
+      ? this._comfortValue(room, entityId)
+      : airco
+        ? this._pendingAirco[roomId] ?? room.aircos.find((a) => a.available)?.target_temperature
+        : this._pendingTemp[roomId] ?? room.target_temperature;
     const [min, max] = airco ? [10, 32] : [5, 30];
     const input = document.createElement("input");
     Object.assign(input, { type: "number", step: "0.5", min, max, value: current ?? "", className: "sp-input" });
@@ -1661,7 +2288,16 @@ class HaClimatePanel extends HTMLElement {
         return;
       }
       const next = Math.min(max, Math.max(min, Math.round(value * 10) / 10));
-      if (airco) {
+      if (kind === "comfort") {
+        const base = room.comfort_temperature ?? next;
+        this._pendingShift[roomId] = Math.round((next - base) * 10) / 10;
+        this._render();
+        this._sendComfort(roomId, null, 0);
+      } else if (kind === "loop") {
+        this._pendingComfort[`${roomId}|${entityId}`] = next;
+        this._render();
+        this._sendComfort(roomId, entityId, 0);
+      } else if (airco) {
         this._pendingAirco[roomId] = next;
         this._render();
         this._sendAircoTemp(roomId, next, 0);
@@ -1705,6 +2341,62 @@ class HaClimatePanel extends HTMLElement {
         this._toast(err?.message || "Instellen mislukt", true);
       }
       delete this._pendingTemp[roomId];
+      await this._refresh();
+    }, delay);
+  }
+
+  /* Comfort temperature: optimistic, collected for a moment, then saved once. */
+  _stepComfort(roomId, entityId, delta) {
+    const room = this._state.rooms.find((r) => r.id === roomId);
+    if (!room) return;
+    if (entityId) {
+      const key = `${roomId}|${entityId}`;
+      const base = this._comfortValue(room, entityId) ?? 20;
+      this._pendingComfort[key] = Math.min(30, Math.max(5, Math.round((base + delta) * 2) / 2));
+    } else {
+      this._pendingShift[roomId] = Math.round(((this._pendingShift[roomId] || 0) + delta) * 10) / 10;
+    }
+    const key = entityId ? `${roomId}|${entityId}` : roomId;
+    this.shadowRoot.querySelectorAll(`[data-comfort="${CSS.escape(key)}"]`).forEach((box) => {
+      box.querySelector(".sp-value").textContent = fmt(this._comfortValue(room, entityId), 1);
+      box.classList.add("pending");
+    });
+    this._sendComfort(roomId, entityId);
+  }
+
+  _sendComfort(roomId, entityId, delay = 900) {
+    const key = entityId ? `${roomId}|${entityId}` : roomId;
+    const room = this._state.rooms.find((r) => r.id === roomId);
+    this._dirty = true;
+    clearTimeout(this._tempTimers[`c-${key}`]);
+    this._tempTimers[`c-${key}`] = setTimeout(async () => {
+      let msg;
+      let text;
+      if (entityId) {
+        const value = this._pendingComfort[key];
+        msg = { type: "ha_climate/comfort/set", room_id: roomId, loop_temps: { [entityId]: value } };
+        const loop = room.loops.find((l) => l.entity_id === entityId);
+        text = `${loop?.name || entityId}: comfort ${fmt(value, 1)} °C`;
+      } else {
+        const delta = this._pendingShift[roomId];
+        if (!delta) {
+          delete this._pendingShift[roomId];
+          this._dirty = false;
+          this._render();
+          return;
+        }
+        msg = { type: "ha_climate/comfort/shift", room_ids: [roomId], delta };
+        text = `${room.name}: comfort ${fmt(this._comfortValue(room), 1)} °C`;
+      }
+      try {
+        await this._ws(msg);
+        this._toast(text);
+      } catch (err) {
+        this._toast(err?.message || "Opslaan mislukt", true);
+      }
+      delete this._pendingComfort[key];
+      delete this._pendingShift[roomId];
+      this._dirty = false;
       await this._refresh();
     }, delay);
   }
@@ -1801,7 +2493,18 @@ class HaClimatePanel extends HTMLElement {
       return;
     }
     const valves = [...root.querySelectorAll('#valve-list input[name="valve"]:checked')].map((i) => i.value);
-    const room = { name, climates, aircos, valves };
+    const humidity_sensors = [...root.querySelectorAll('#humidity-list input[name="humidity"]:checked')].map((i) => i.value);
+    const occupancy_sensors = [...root.querySelectorAll('#occupancy-list input[name="occupancy"]:checked')].map((i) => i.value);
+    if (!climates.length && !aircos.length) {
+      this._toast("Kies minstens één vloerverwarmingslus of airco", true);
+      return;
+    }
+    const room = {
+      name, climates, aircos, valves, humidity_sensors, occupancy_sensors,
+      airco_mode: root.getElementById("airco-mode").value,
+      occupancy_timeout: numOrNull(root.getElementById("occupancy-timeout").value) ?? 30,
+      airco_boost: numOrNull(root.getElementById("airco-boost").value) ?? 2,
+    };
     if (this._dialog.room?.id) room.id = this._dialog.room.id;
     const result = await this._call({ type: "ha_climate/room/save", room }, room.id ? "Kamer opgeslagen" : "Kamer toegevoegd");
     if (result) {
@@ -1824,6 +2527,7 @@ class HaClimatePanel extends HTMLElement {
       comfort_time: get("comfort_time").value,
       optimum_start: get("optimum_start").checked,
       use_global_night: global,
+      partial_offset: numOrNull(get("partial_offset").value) ?? 0,
     };
     if (absolute && room.night_temp === null) {
       this._toast("Vul een nachttemperatuur in", true);
@@ -1855,6 +2559,7 @@ class HaClimatePanel extends HTMLElement {
     const get = (n) => form.querySelector(`[name="${n}"]`).value;
     const settings = {
       outdoor_sensor: get("outdoor_sensor"),
+      outdoor_humidity_sensor: get("outdoor_humidity_sensor") || null,
       gas_sensor: get("gas_sensor"),
       heating_limit: numOrNull(get("heating_limit")),
       baseline_days: numOrNull(get("baseline_days")),
@@ -1868,6 +2573,11 @@ class HaClimatePanel extends HTMLElement {
       night_start: get("night_start"),
       night_end: get("night_end"),
       night_offset: numOrNull(get("night_offset")),
+      away_entities: [...form.querySelectorAll('[name="away_entity"]:checked')].map((i) => i.value),
+      away_delay: numOrNull(get("away_delay")) ?? 60,
+      away_offset: numOrNull(get("away_offset")) ?? -2,
+      vacation_temp: numOrNull(get("vacation_temp")) ?? 15,
+      away_aircos_off: form.querySelector('[name="away_aircos_off"]').checked,
       fireplace_climate: get("fireplace_climate") || null,
       fireplace_temp_sensor: get("fireplace_temp_sensor") || null,
       fireplace_threshold: numOrNull(get("fireplace_threshold")),
@@ -1887,6 +2597,247 @@ class HaClimatePanel extends HTMLElement {
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => (el.className = "toast"), 3500);
   }
+}
+
+/* ---------------------------------------------------------------------------
+ * Room helpers: icons, humidity, sparkline, day bar and history chart
+ * ------------------------------------------------------------------------- */
+const ICONS = {
+  home: "M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z",
+  fire: "M17.66 11.2C17.43 10.9 17.15 10.64 16.89 10.38C16.22 9.78 15.46 9.35 14.82 8.72C13.33 7.26 13 4.85 13.95 3C13 3.23 12.17 3.75 11.46 4.32C8.87 6.4 7.85 10.07 9.07 13.22C9.11 13.32 9.15 13.42 9.15 13.55C9.15 13.77 9 13.97 8.8 14.05C8.57 14.15 8.33 14.09 8.14 13.93C8.08 13.88 8.04 13.83 8 13.76C6.87 12.33 6.69 10.28 7.45 8.64C5.78 10 4.87 12.3 5 14.47C5.06 14.97 5.12 15.47 5.29 15.97C5.43 16.57 5.7 17.17 6 17.7C7.08 19.43 8.95 20.67 10.96 20.92C13.1 21.19 15.39 20.8 17.03 19.32C18.86 17.66 19.5 15 18.56 12.72L18.43 12.46C18.22 12 17.66 11.2 17.66 11.2M14.5 17.5C14.22 17.74 13.76 18 13.4 18.1C12.28 18.5 11.16 17.94 10.5 17.28C11.69 17 12.4 16.12 12.61 15.23C12.78 14.43 12.46 13.77 12.33 13C12.21 12.26 12.23 11.63 12.5 10.94C12.69 11.32 12.89 11.7 13.13 12C13.9 13 15.11 13.44 15.37 14.8C15.41 14.94 15.43 15.08 15.43 15.23C15.46 16.05 15.1 16.95 14.5 17.5H14.5Z",
+  moon: "M17.75,4.09L15.22,6.03L16.13,9.09L13.5,7.28L10.87,9.09L11.78,6.03L9.25,4.09L12.44,4L13.5,1L14.56,4L17.75,4.09M21.25,11L19.61,12.25L20.2,14.23L18.5,13.06L16.8,14.23L17.39,12.25L15.75,11L17.81,10.95L18.5,9L19.19,10.95L21.25,11M18.97,15.95C19.8,15.87 20.69,17.05 20.16,17.8C19.84,18.25 19.5,18.67 19.08,19.07C15.17,23 8.84,23 4.94,19.07C1.03,15.17 1.03,8.83 4.94,4.93C5.34,4.53 5.76,4.17 6.21,3.85C6.96,3.32 8.14,4.21 8.06,5.04C7.79,7.9 8.75,10.87 10.95,13.06C13.14,15.26 16.1,16.22 18.97,15.95Z",
+  thermo: "M15 13V5A3 3 0 0 0 9 5V13A5 5 0 1 0 15 13M12 4A1 1 0 0 1 13 5V8H11V5A1 1 0 0 1 12 4Z",
+  drop: "M12,20A6,6 0 0,1 6,14C6,10 12,3.25 12,3.25C12,3.25 18,10 18,14A6,6 0 0,1 12,20Z",
+  alert: "M13,14H11V10H13M13,18H11V16H13M1,21H23L12,2L1,21Z",
+  leaf: "M17,8C8,10 5.9,16.17 3.82,21.34L5.71,22L6.66,19.7C7.14,19.87 7.64,20 8,20C19,20 22,3 22,3C21,5 14,5.25 9,6.25C4,7.25 2,11.5 2,13.5C2,15.5 3.75,17.25 3.75,17.25C7,8 17,8 17,8Z",
+  clock: "M12,20A8,8 0 0,0 20,12A8,8 0 0,0 12,4A8,8 0 0,0 4,12A8,8 0 0,0 12,20M12,2A10,10 0 0,1 22,12A10,10 0 0,1 12,22C6.47,22 2,17.5 2,12A10,10 0 0,1 12,2M12.5,7V12.25L17,14.92L16.25,16.15L11,13V7H12.5Z",
+  snow: "M20.79,13.95L18.46,14.57L16.46,13.44V10.56L18.46,9.43L20.79,10.05L21.31,8.12L19.54,7.65L20,5.88L18.07,5.36L17.45,7.69L15.45,8.82L13,7.38V5.12L14.71,3.41L13.29,2L12,3.29L10.71,2L9.29,3.41L11,5.12V7.38L8.5,8.82L6.5,7.69L5.92,5.36L4,5.88L4.47,7.65L2.7,8.12L3.22,10.05L5.55,9.43L7.55,10.56V13.45L5.55,14.58L3.22,13.96L2.7,15.89L4.47,16.36L4,18.12L5.93,18.64L6.55,16.31L8.55,15.18L11,16.62V18.88L9.29,20.59L10.71,22L12,20.71L13.29,22L14.7,20.59L13,18.88V16.62L15.5,15.17L17.5,16.3L18.12,18.63L20,18.12L19.53,16.35L21.3,15.88L20.79,13.95M9.5,10.56L12,9.11L14.5,10.56V13.44L12,14.89L9.5,13.44V10.56Z",
+  pause: "M14,19H18V5H14M6,19H10V5H6V19Z",
+  cards: "M3,11H11V3H3M3,21H11V13H3M13,21H21V13H13M13,3V11H21V3",
+  list: "M3,4H7V8H3V4M9,5V7H21V5H9M3,10H7V14H3V10M9,11V13H21V11H9M3,16H7V20H3V16M9,17V19H21V17H9",
+  chevron: "M8.59,16.58L13.17,12L8.59,7.41L10,6L16,12L10,18L8.59,16.58Z",
+  back: "M20,11V13H8L13.5,18.5L12.08,19.92L4.16,12L12.08,4.08L13.5,5.5L8,11H20Z",
+  sofa: "M21 9V7C21 5.35 19.65 4 18 4H14C13.23 4 12.53 4.3 12 4.78C11.47 4.3 10.77 4 10 4H6C4.35 4 3 5.35 3 7V9C1.35 9 0 10.35 0 12V17C0 18.65 1.35 20 3 20V22H5V20H19V22H21V20C22.65 20 24 18.65 24 17V12C24 10.35 22.65 9 21 9M14 6H18C18.55 6 19 6.45 19 7V9.78C18.39 10.33 18 11.12 18 12V14H13V7C13 6.45 13.45 6 14 6M5 7C5 6.45 5.45 6 6 6H10C10.55 6 11 6.45 11 7V14H6V12C6 11.12 5.61 10.33 5 9.78V7M22 17C22 17.55 21.55 18 21 18H3C2.45 18 2 17.55 2 17V12C2 11.45 2.45 11 3 11S4 11.45 4 12V16H20V12C20 11.45 20.45 11 21 11S22 11.45 22 12V17Z",
+  radiator: "M7.95,3L6.53,5.19L7.95,7.4H7.94L5.95,10.5L4.22,9.6L5.64,7.39L4.22,5.19L6.22,2.09L7.95,3M13.95,2.89L12.53,5.1L13.95,7.3L13.94,7.31L11.95,10.4L10.22,9.5L11.64,7.3L10.22,5.1L12.22,2L13.95,2.89M20,2.89L18.56,5.1L20,7.3V7.31L18,10.4L16.25,9.5L17.67,7.3L16.25,5.1L18.25,2L20,2.89M2,22V14A2,2 0 0,1 4,12H20A2,2 0 0,1 22,14V22H20V20H4V22H2M6,14A1,1 0 0,0 5,15V17A1,1 0 0,0 6,18A1,1 0 0,0 7,17V15A1,1 0 0,0 6,14M10,14A1,1 0 0,0 9,15V17A1,1 0 0,0 10,18A1,1 0 0,0 11,17V15A1,1 0 0,0 10,14M14,14A1,1 0 0,0 13,15V17A1,1 0 0,0 14,18A1,1 0 0,0 15,17V15A1,1 0 0,0 14,14M18,14A1,1 0 0,0 17,15V17A1,1 0 0,0 18,18A1,1 0 0,0 19,17V15A1,1 0 0,0 18,14Z",
+  brain: "M21.33,12.91C21.42,14.46 20.71,15.95 19.44,16.86L20.21,18.35C20.44,18.8 20.47,19.33 20.27,19.8C20.08,20.27 19.69,20.64 19.21,20.8L18.42,21.05C18.25,21.11 18.06,21.14 17.88,21.14C17.37,21.14 16.89,20.91 16.56,20.5L14.44,18C13.55,17.85 12.71,17.47 12,16.9C11.5,17.05 11,17.13 10.5,17.13C9.62,17.13 8.74,16.86 8,16.34C7.47,16.5 6.93,16.57 6.38,16.56C5.59,16.57 4.81,16.41 4.08,16.11C2.65,15.47 1.7,14.07 1.65,12.5C1.57,11.78 1.69,11.05 2,10.39C1.71,9.64 1.68,8.82 1.93,8.06C2.3,7.11 3,6.32 3.87,5.82C4.45,4.13 6.08,3 7.87,3.12C9.47,1.62 11.92,1.46 13.7,2.75C14.12,2.64 14.56,2.58 15,2.58C16.36,2.55 17.65,3.15 18.5,4.22C20.54,4.75 22,6.57 22.08,8.69C22.13,9.8 21.83,10.89 21.22,11.82C21.29,12.18 21.33,12.54 21.33,12.91Z",
+  valve: "M22,11H16.83L18.24,9.59L16.83,8.17L13,12L16.83,15.83L18.24,14.41L16.83,13H22V11M2,11H7.17L5.76,9.59L7.17,8.17L11,12L7.17,15.83L5.76,14.41L7.17,13H2V11Z",
+  wind: "M4,10A1,1 0 0,1 3,9A1,1 0 0,1 4,8H12A2,2 0 0,0 14,6A2,2 0 0,0 12,4C11.45,4 10.95,4.22 10.59,4.59C10.2,5 9.56,5 9.17,4.59C8.78,4.2 8.78,3.56 9.17,3.17C9.9,2.45 10.9,2 12,2A4,4 0 0,1 16,6A4,4 0 0,1 12,10H4M19,12A1,1 0 0,0 20,11A1,1 0 0,0 19,10C18.72,10 18.47,10.11 18.29,10.29C17.9,10.68 17.27,10.68 16.88,10.29C16.5,9.9 16.5,9.27 16.88,8.88C17.42,8.34 18.17,8 19,8A3,3 0 0,1 22,11A3,3 0 0,1 19,14H5A1,1 0 0,1 4,13A1,1 0 0,1 5,12H19M18,18H4A1,1 0 0,1 3,17A1,1 0 0,1 4,16H18A3,3 0 0,1 21,19A3,3 0 0,1 18,22C17.17,22 16.42,21.66 15.88,21.12C15.5,20.73 15.5,20.1 15.88,19.71C16.27,19.32 16.9,19.32 17.29,19.71C17.47,19.89 17.72,20 18,20A1,1 0 0,0 19,19A1,1 0 0,0 18,18Z",
+  walk: "M14.12,10H19V8.2H15.38L13.38,4.87C13.08,4.37 12.54,4.03 11.92,4.03C11.74,4.03 11.58,4.06 11.42,4.11L6,5.8V11H7.8V7.33L9.91,6.67L6,22H7.8L10.67,13.89L13,17V22H14.8V15.59L12.31,11.05L13.04,8.18M14,3.8C15,3.8 15.8,3 15.8,2C15.8,1 15,0.2 14,0.2C13,0.2 12.2,1 12.2,2C12.2,3 13,3.8 14,3.8Z",
+  plane: "M20.56 3.91C21.15 4.5 21.15 5.45 20.56 6.03L16.67 9.92L18.79 19.11L17.38 20.53L13.5 13.1L9.6 17L9.96 19.47L8.89 20.53L7.13 17.35L3.94 15.58L5 14.5L7.5 14.87L11.37 11L3.94 7.09L5.36 5.68L14.55 7.8L18.44 3.91C19 3.33 20 3.33 20.56 3.91Z",
+  power: "M16.56,5.44L15.11,6.89C16.84,7.94 18,9.83 18,12A6,6 0 0,1 12,18A6,6 0 0,1 6,12C6,9.83 7.16,7.94 8.88,6.88L7.44,5.44C5.36,6.88 4,9.28 4,12A8,8 0 0,0 12,20A8,8 0 0,0 20,12C20,9.28 18.64,6.88 16.56,5.44M13,3H11V13H13",
+};
+
+const AIRCO_MODE_LABEL = { manual: "Handmatig", schedule: "Volgens schema", presence: "Bij aanwezigheid" };
+
+const dateTimeLabel = (iso) => {
+  if (!iso) return "–";
+  const d = new Date(iso);
+  const opts = { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" };
+  try {
+    return d.toLocaleString("nl-NL", SERVER_TZ ? { ...opts, timeZone: SERVER_TZ } : opts);
+  } catch (err) {
+    return d.toLocaleString("nl-NL", opts);
+  }
+};
+
+const HUMIDITY = {
+  dry: { label: "Droog", color: "#ffb300", text: "Onder 40 %: droge ogen, keel en huid; statische elektriciteit." },
+  ok: { label: "Goed", color: "#43a047", text: "Tussen 40 en 60 %: prettig en geen risico op condens." },
+  humid: { label: "Vochtig", color: "#29b6f6", text: "Boven 60 %: ventileer na douchen en koken." },
+  risk: { label: "Condensrisico", color: "#fb8c00", text: "Aan de koudste muur is het boven 70 %: ventileer of zet de kamer niet te laag." },
+  mold: { label: "Schimmelrisico", color: "#e53935", text: "Aan de koudste muur is het 80 % of meer: ventileer goed en vermijd lange, diepe verlaging." },
+};
+
+const toMinutes = (hm) => {
+  const [h, m] = String(hm || "0:0").split(":").map(Number);
+  return (h || 0) * 60 + (m || 0);
+};
+const nowMinutes = (iso) => toMinutes((iso || "").slice(11, 16));
+
+function setbackVerdictChip(c) {
+  if (!c) return '<span class="muted">–</span>';
+  const V = {
+    worth: ["Loont", "#43a047"],
+    fair: ["Matig", "#ffa726"],
+    little: ["Weinig", "#e53935"],
+    off: ["Uit", "#9e9e9e"],
+    unknown: ["Onbekend", "#9e9e9e"],
+  }[c.verdict] || ["–", "#9e9e9e"];
+  return `<span class="chip" style="--chip:${V[1]}">${V[0]}${c.eur_month !== null && c.eur_month !== undefined ? ` · ${euro(c.eur_month)}/mnd` : ""}</span>`;
+}
+
+/** Comfort segments of today as [start, end] minutes (0–1440). */
+function comfortSegments(room, state) {
+  const s = room.schedule;
+  if (!room.enabled || !state.master) return [[0, 1440]];
+  const split = (a, b) => (a <= b ? [[a, b]] : [[a, 1440], [0, b]]);
+  if (s.periods && s.periods.length) return s.periods.flatMap((p) => split(toMinutes(p.start), toMinutes(p.end)));
+  const start = toMinutes(s.night_start);
+  const end = toMinutes(s.optimum_start ? s.comfort_time : s.night_end);
+  return start <= end ? [[0, start], [end, 1440]] : [[end, start]];
+}
+
+function nextChange(room, nowIso) {
+  const now = nowMinutes(nowIso);
+  const segs = comfortSegments(room, { master: true }).sort((a, b) => a[0] - b[0]);
+  const hm = (m) => `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  const inside = segs.find(([a, b]) => a <= now && now < b);
+  if (inside) {
+    const wraps = inside[1] === 1440 && segs.some(([a]) => a === 0);
+    return wraps ? "Comfort tot morgen" : `Comfort tot ${hm(inside[1])}`;
+  }
+  const next = segs.find(([a]) => a > now) || segs[0];
+  return next ? `Verlaagd tot ${hm(next[0])}` : null;
+}
+
+/** 0–24 h bar with comfort periods, the lowered rest, optimum start and now. */
+function dayBar(room, state, labels = true) {
+  const segs = comfortSegments(room, state);
+  const pct = (m) => `${((m / 1440) * 100).toFixed(2)}%`;
+  const comfort = room.comfort_temperature;
+  let html = segs
+    .filter(([a, b]) => b > a)
+    .map(([a, b]) => `<span class="db-seg" style="left:${pct(a)};width:${pct(b - a)}" title="Comfort ${fmt(comfort, 1, "°C")}">${(b - a) / 1440 > 0.14 ? `${fmt(comfort, 1)}°` : ""}</span>`)
+    .join("");
+  const start = room.preheat?.next_heating_start;
+  if (start && start.slice(0, 10) === (state.now || "").slice(0, 10)) {
+    const sm = nowMinutes(start);
+    const next = segs.map(([a]) => a).filter((a) => a >= sm).sort((a, b) => a - b)[0];
+    if (next !== undefined && next > sm) html += `<span class="db-pre" style="left:${pct(sm)};width:${pct(next - sm)}" title="Optimum start ${timeOf(start)}"></span>`;
+  }
+  html += `<span class="db-now" style="left:${pct(nowMinutes(state.now))}"></span>`;
+  const ticks = labels ? `<div class="db-ticks">${[0, 6, 12, 18, 24].map((h) => `<span style="left:${pct(h * 60)}">${h}</span>`).join("")}</div>` : "";
+  return `<div class="daybar-wrap"><div class="daybar">${html}</div>${ticks}</div>`;
+}
+
+let GRADIENT_ID = 0;
+/** Small chart of the last hours: temperature (area) and the target (dashed). */
+function sparkline(trace, color, width = 300, height = 64) {
+  const temps = trace.temperature || [];
+  const targets = trace.target || [];
+  const all = [...temps, ...targets].filter((v) => v !== null && v !== undefined);
+  if (all.length < 2) return '<div class="spark-empty"></div>';
+  const min = Math.min(...all) - 0.4;
+  const max = Math.max(...all) + 0.4;
+  const n = Math.max(temps.length, targets.length);
+  const x = (i) => (i / Math.max(1, n - 1)) * width;
+  const y = (v) => height - ((v - min) / (max - min)) * (height - 6) - 3;
+  const path = (values, step = false) => {
+    let d = "";
+    let prev = null;
+    values.forEach((v, i) => {
+      if (v === null || v === undefined) {
+        prev = null;
+        return;
+      }
+      if (prev === null) d += `M${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      else if (step) d += `H${x(i).toFixed(1)}V${y(v).toFixed(1)}`;
+      else d += `L${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      prev = v;
+    });
+    return d;
+  };
+  const id = `sg${(GRADIENT_ID += 1)}`;
+  const line = path(temps);
+  const firstIdx = temps.findIndex((v) => v !== null && v !== undefined);
+  const lastIdx = temps.length - 1 - [...temps].reverse().findIndex((v) => v !== null && v !== undefined);
+  const area = line && firstIdx >= 0 ? `${line}L${x(lastIdx).toFixed(1)},${height}L${x(firstIdx).toFixed(1)},${height}Z` : "";
+  return `<svg class="sparkline" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" width="100%" height="${height}">
+    <defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:${color};stop-opacity:.35"/><stop offset="1" style="stop-color:${color};stop-opacity:0"/></linearGradient></defs>
+    ${area ? `<path d="${area}" style="fill:url(#${id})"/>` : ""}
+    <path d="${path(targets, true)}" class="sp-target" vector-effect="non-scaling-stroke"/>
+    <path d="${line}" style="fill:none;stroke:${color};stroke-width:2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+  </svg>`;
+}
+
+/** Stacked panels over time (temperature + heating, humidity, outdoor) with one tooltip. */
+function historyChart({ width, times, hours, panels }) {
+  const w = Math.max(280, width);
+  const pad = { left: 40, right: 8, top: 16, gap: 22, bottom: 22 };
+  const innerW = w - pad.left - pad.right;
+  const n = times.length;
+  const x = (i) => pad.left + (i / Math.max(1, n - 1)) * innerW;
+  const total = panels.reduce((sum, p) => sum + p.height + pad.gap, pad.top - pad.gap + pad.bottom + 4);
+  let svg = `<svg viewBox="0 0 ${w} ${total}" width="100%" height="${total}">`;
+  let top = pad.top;
+  const tipRows = Array.from({ length: n }, () => []);
+  for (const p of panels) {
+    const vals = p.lines.flatMap((l) => l.values).filter((v) => v !== null && v !== undefined);
+    let lo = p.min ?? Math.floor(Math.min(...vals, Infinity) - 0.5);
+    let hi = p.max ?? Math.ceil(Math.max(...vals, -Infinity) + 0.5);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) [lo, hi] = [0, 1];
+    if (hi - lo < 2) hi = lo + 2;
+    const y = (v) => top + p.height - ((v - lo) / (hi - lo)) * p.height;
+    svg += `<text x="${pad.left}" y="${top - 4}" class="axis">${esc(p.title)}</text>`;
+    svg += `<rect x="${pad.left}" y="${top}" width="${innerW}" height="${p.height}" class="hc-bg"/>`;
+    if (p.band) svg += `<rect x="${pad.left}" y="${y(p.band[1])}" width="${innerW}" height="${y(p.band[0]) - y(p.band[1])}" class="hc-band"/>`;
+    const steps = 4;
+    for (let t = 0; t <= steps; t += 1) {
+      const v = lo + ((hi - lo) * t) / steps;
+      const yy = y(v);
+      svg += `<line x1="${pad.left}" x2="${w - pad.right}" y1="${yy}" y2="${yy}" class="grid"/>`;
+      if (t % 2 === 0 || p.height > 120) svg += `<text x="${pad.left - 5}" y="${yy + 4}" class="axis" text-anchor="end">${fmt(v, hi - lo < 6 ? 1 : 0)}</text>`;
+    }
+    if (p.bars) {
+      const bw = innerW / Math.max(1, n - 1);
+      p.bars.values.forEach((v, i) => {
+        if (v) svg += `<rect x="${x(i) - bw / 2}" y="${top + p.height - 8}" width="${bw + 0.5}" height="8" style="fill:${p.bars.color};opacity:.75"/>`;
+        if (v !== null && v !== undefined) tipRows[i].push(`<div><i style="background:${p.bars.color}"></i>${esc(p.bars.name)}: <b>${v ? "ja" : "nee"}</b></div>`);
+      });
+    }
+    for (const l of p.lines) {
+      let d = "";
+      let prev = null;
+      l.values.forEach((v, i) => {
+        if (v === null || v === undefined) {
+          prev = null;
+          return;
+        }
+        if (prev === null) d += `M${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+        else if (l.step) d += `H${x(i).toFixed(1)}V${y(v).toFixed(1)}`;
+        else d += `L${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+        prev = v;
+        tipRows[i].push(`<div><i style="background:${l.color}"></i>${esc(l.name)}: <b>${fmt(v, p.digits, p.title.includes("%") ? "%" : "°C")}</b></div>`);
+      });
+      svg += `<path d="${d}" style="fill:none;stroke:${l.color};stroke-width:${l.width || 1.8}" ${l.dashed ? 'stroke-dasharray="5 4"' : ""} stroke-linejoin="round"/>`;
+    }
+    top += p.height + pad.gap;
+  }
+  const bottom = top - pad.gap;
+  // x axis: round hours (or days for long windows)
+  const every = hours <= 6 ? 1 : hours <= 24 ? 3 : hours <= 72 ? 12 : 24;
+  const dayFmt = (d) => {
+    try {
+      return d.toLocaleDateString("nl-NL", { weekday: "short", day: "numeric", ...(SERVER_TZ ? { timeZone: SERVER_TZ } : {}) });
+    } catch (err) {
+      return d.toLocaleDateString("nl-NL", { weekday: "short", day: "numeric" });
+    }
+  };
+  // A tick where the local time crosses a multiple of `every` hours.
+  const bucket = (iso) => {
+    const [hh, mm] = timeOf(iso).split(":").map(Number);
+    return Math.floor((hh * 60 + mm) / (every * 60));
+  };
+  times.forEach((iso, i) => {
+    if (i === 0 || bucket(iso) === bucket(times[i - 1])) return;
+    const hh = bucket(iso) * every;
+    const local = `${String(hh).padStart(2, "0")}:00`;
+    const xx = x(i);
+    if (xx < pad.left + 14 || xx > w - pad.right - 14) return;
+    svg += `<line x1="${xx}" x2="${xx}" y1="${pad.top}" y2="${bottom}" class="grid v"/>`;
+    svg += `<text x="${xx}" y="${bottom + 15}" class="axis" text-anchor="middle">${every >= 24 ? dayFmt(new Date(iso)) : every >= 12 && hh === 0 ? dayFmt(new Date(iso)) : local}</text>`;
+  });
+  const colW = innerW / Math.max(1, n - 1);
+  times.forEach((iso, i) => {
+    const title = every >= 12 ? `${dayFmt(new Date(iso))} ${timeOf(iso)}` : timeOf(iso);
+    const tip = `<div class="tip-title">${esc(title)}</div>${tipRows[i].join("")}`;
+    svg += `<rect x="${x(i) - colW / 2}" y="${pad.top}" width="${colW}" height="${bottom - pad.top}" fill="transparent" data-tip="${esc(tip)}"/>`;
+  });
+  svg += "</svg>";
+  const legend = panels
+    .flatMap((p) => [...p.lines.map((l) => `<span><i class="line" style="background:${l.color}"></i>${esc(l.name)}</span>`), p.bars ? `<span><i style="background:${p.bars.color}"></i>${esc(p.bars.name)}</span>` : ""])
+    .join("");
+  return `${svg}<div class="tip"></div><div class="legend">${legend}${panels.some((p) => p.band) ? '<span><i style="background:#43a047;opacity:.3"></i>Vocht 40–60 %</span>' : ""}</div>`;
 }
 
 /* ---------------------------------------------------------------------------
@@ -2328,12 +3279,127 @@ const STYLE = `
   .split { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--border); margin: 6px 0 2px; }
   .split span { display: block; height: 100%; }
   .legend .shade-key { width: 12px; height: 10px; background: #5c6bc0; opacity: .25; border-radius: 2px; }
+  /* ----- rooms (overview) ----- */
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 18px; font-size: 13px;
+    background: var(--card); border: 1px solid var(--border); white-space: nowrap; }
+  .pill svg { width: 16px; height: 16px; fill: var(--pill, var(--muted)); }
+  .pill b { font-weight: 600; }
+  select.compact { width: auto; padding: 6px 8px; font-size: 13px; border-radius: 18px; }
+  .seg svg { width: 18px; height: 18px; fill: currentColor; display: block; }
+  .segmented.small .seg { padding: 4px 10px; font-size: 12px; }
+  .grid.rooms { grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+  .card.room { display: flex; flex-direction: column; padding: 14px 16px 10px; overflow: hidden; }
+  .rc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .rc-name { display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; padding: 0; color: inherit; font: inherit;
+    font-size: 17px; font-weight: 500; cursor: pointer; text-align: left; }
+  .rc-name svg { width: 18px; height: 18px; fill: var(--muted); }
+  .rc-name:hover svg { fill: var(--accent); }
+  .rc-status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--st, var(--muted)); white-space: nowrap; }
+  .rc-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--st, var(--muted)); }
+  .card.room.warm .rc-status i { box-shadow: 0 0 0 3px color-mix(in srgb, var(--st) 25%, transparent); }
+  .rc-main { display: flex; justify-content: space-between; align-items: flex-end; gap: 8px; margin-top: 6px; }
+  .rc-temp { display: flex; align-items: flex-start; gap: 2px; flex-wrap: wrap; }
+  .huge { font-size: 46px; font-weight: 300; line-height: 1; letter-spacing: -1px; }
+  .huge.xl { font-size: 60px; }
+  .deg { font-size: 16px; color: var(--muted); margin: 4px 10px 0 2px; }
+  .rc-target { text-align: right; }
+  .rc-target .thermo { margin-top: 2px; }
+  .hum { display: inline-flex; align-items: center; gap: 3px; font-size: 13px; color: var(--hum, var(--muted)); margin-top: 6px; white-space: nowrap; }
+  .hum svg { width: 14px; height: 14px; fill: var(--hum, var(--muted)); }
+  .spark { position: relative; margin: 8px -16px 0; height: 64px; }
+  .sparkline { display: block; }
+  .sparkline .sp-target { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 4 3; opacity: .8; }
+  .spark-empty { height: 64px; background: linear-gradient(transparent, color-mix(in srgb, var(--muted) 8%, transparent)); }
+  .spark-hint { position: absolute; left: 14px; bottom: 6px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px;
+    padding: 3px 10px; border-radius: 14px; background: color-mix(in srgb, var(--card) 85%, transparent); border: 1px solid var(--border);
+    backdrop-filter: blur(4px); max-width: calc(100% - 28px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spark-hint svg { width: 14px; height: 14px; fill: var(--muted); flex: none; }
+  .rc-comfort { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0 4px; padding: 8px 10px;
+    border-radius: 10px; background: var(--secondary-background-color, rgba(127,127,127,.08)); }
+  .rc-label { display: flex; align-items: center; gap: 6px; font-weight: 500; font-size: 14px; }
+  .rc-label svg { width: 16px; height: 16px; fill: var(--muted); }
+  .rc-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .thermo.pending .sp-value { color: var(--accent); }
+  table.room-table td { vertical-align: middle; }
+  table.room-table th.num, table.room-table td.num { text-align: right; white-space: nowrap; }
+  table.room-table .hum { margin: 0; }
+  .spark-cell { width: 120px; }
+  button.link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-weight: 500; cursor: pointer; text-align: left; }
+  /* ----- presence ----- */
+  .card.presence { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 12px;
+    box-shadow: inset 4px 0 0 var(--pc); }
+  .pr-icon { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; flex: none;
+    background: color-mix(in srgb, var(--pc) 18%, transparent); }
+  .pr-icon svg { width: 22px; height: 22px; fill: var(--pc); }
+  .pr-main { flex: 1; min-width: 200px; }
+  .pr-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+  .partial-field small { font-size: 11px; }
+  .vac-form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .vac-form input { width: auto; padding: 6px 8px; }
+  .airco-ctl { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .sb-bar { display: flex; height: 22px; border-radius: 6px; overflow: hidden; background: var(--comfort-c); margin: 4px 0 10px; font-size: 11px; }
+  .sb-bar span { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; }
+  .sb-off { background: var(--lowered-c); }
+  .sb-heat { background: repeating-linear-gradient(135deg, #ffa72666 0 4px, transparent 4px 8px); }
+  /* ----- room detail ----- */
+  .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .detail-head h2 { margin: 0; font-weight: 400; font-size: 22px; }
+  .icon-btn.plain { color: var(--primary-text-color); }
+  .icon-btn.plain:hover { background: color-mix(in srgb, var(--primary-text-color) 8%, transparent); }
+  .detail-grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; }
+  .facts { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0; font-size: 13px; color: var(--muted); }
+  .facts span { display: inline-flex; align-items: center; gap: 5px; }
+  .facts svg { width: 15px; height: 15px; fill: var(--muted); }
+  .chart .hc-bg { fill: color-mix(in srgb, var(--primary-text-color) 2.5%, transparent); }
+  .chart .hc-band { fill: #43a047; opacity: .12; }
+  .chart .grid.v { opacity: .5; }
+  .list-row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--border); }
+  .lr-icon { width: 36px; height: 36px; border-radius: 50%; flex: none; display: flex; align-items: center; justify-content: center;
+    background: var(--secondary-background-color, rgba(127,127,127,.1)); }
+  .lr-icon svg { width: 20px; height: 20px; fill: var(--muted); }
+  .lr-icon.on { background: color-mix(in srgb, #ff7043 18%, transparent); }
+  .lr-icon.on svg { fill: #ff7043; }
+  .lr-main { flex: 1; min-width: 0; }
+  /* ----- day bar ----- */
+  .daybar-wrap { margin: 4px 0 14px; }
+  .daybar { position: relative; height: 22px; border-radius: 6px;
+    background: var(--lowered-c); overflow: hidden; }
+  :host { --comfort-c: color-mix(in srgb, #ff7043 45%, var(--card)); --lowered-c: color-mix(in srgb, #5c6bc0 18%, var(--card)); }
+  .db-seg { position: absolute; top: 0; bottom: 0; background: var(--comfort-c); border-left: 1px solid #ff7043; border-right: 1px solid #ff7043;
+    font-size: 11px; display: flex; align-items: center; justify-content: center; color: var(--primary-text-color); }
+  .db-pre { position: absolute; top: 0; bottom: 0; background: repeating-linear-gradient(135deg, #ffa72666 0 4px, transparent 4px 8px); }
+  .db-now { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--accent); }
+  .db-ticks { position: relative; height: 14px; font-size: 10px; color: var(--muted); }
+  .db-ticks span { position: absolute; transform: translateX(-50%); top: 2px; }
+  .db-ticks span:first-child { transform: none; }
+  .db-ticks span:last-child { transform: translateX(-100%); }
+  .day-overview { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .do-row { display: grid; grid-template-columns: minmax(90px, 160px) 1fr; gap: 10px; align-items: center; }
+  .do-row .daybar-wrap { margin: 0; }
+  .do-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* ----- comfort overview ----- */
+  .comfort-card .card-head { align-items: flex-start; flex-wrap: wrap; margin-bottom: 8px; }
+  .shift-all { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn.tonal { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+  .co-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 0 24px; }
+  .co-room { border-top: 1px solid var(--border); padding: 8px 0; }
+  .co-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .co-loops { border: 0; padding: 4px 0 0; font-size: 13px; }
+  .co-loop { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0 4px 12px; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
   @media (max-width: 600px) {
     .step-line { display: none; }
     .content { padding: 8px; }
     .grid.wide { grid-template-columns: 1fr; }
+    .detail-grid { grid-template-columns: 1fr; }
+    .pr-actions { align-items: stretch; width: 100%; }
+    .pr-actions .segmented { overflow-x: auto; }
+    .pills { flex-wrap: nowrap; overflow-x: auto; margin: 0 -8px 12px; padding: 0 8px; scrollbar-width: none; }
+    .huge { font-size: 40px; }
+    .huge.xl { font-size: 52px; }
+    .room-table th:nth-child(2), .room-table td:nth-child(2), .spark-cell, .room-table th:last-child { display: none; }
     .tab span { display: none; }
     .tab { flex: 1; justify-content: center; }
     .big { font-size: 26px; }

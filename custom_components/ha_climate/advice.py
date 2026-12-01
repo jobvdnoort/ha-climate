@@ -125,6 +125,71 @@ def setback_degree_hours(
     return area + drop * drop / (2 * rate)
 
 
+def setback_effect(
+    delta_t: float,
+    cooling: float,
+    offset: float,
+    hours: float,
+    heat_rate: float,
+    optimum_start: bool = True,
+) -> dict[str, float]:
+    """What one lowering window does in a room.
+
+    The room cools freely towards outside until it reaches the lowered
+    setpoint. With optimum start the heating comes back on so the room is warm
+    again at the end of the window, so a slow room is "off" for less time.
+    Returns the drop (°C), the hours the heating is off, the hours of reheating
+    and the degree hours below the comfort temperature (the saving).
+    """
+    zero = {"drop": 0.0, "off_hours": 0.0, "reheat_hours": 0.0, "degree_hours": 0.0}
+    depth = abs(offset)
+    if delta_t <= 0 or depth <= 0 or hours <= 0:
+        return zero
+    k = max(cooling, 1e-4)
+    rate = heat_rate if heat_rate and heat_rate > 0.05 else DEFAULT_HEAT_RATE
+    reach = -math.log(1 - depth / delta_t) / k if depth < delta_t else math.inf
+
+    def drop_at(t: float) -> float:
+        return min(depth, delta_t * (1 - math.exp(-k * t)))
+
+    def area_at(t: float) -> float:
+        if t <= reach:
+            return delta_t * (t - (1 - math.exp(-k * t)) / k)
+        return delta_t * (reach - (1 - math.exp(-k * reach)) / k) + depth * (t - reach)
+
+    off = hours
+    if optimum_start:
+        # Latest switch-off length so that off + reheat fits in the window.
+        lo, hi = 0.0, hours
+        for _ in range(40):
+            mid = (lo + hi) / 2
+            if mid + drop_at(mid) / rate <= hours:
+                lo = mid
+            else:
+                hi = mid
+        off = lo
+    drop = drop_at(off)
+    return {
+        "drop": drop,
+        "off_hours": off,
+        "reheat_hours": drop / rate,
+        "degree_hours": area_at(off) + drop * drop / (2 * rate),
+    }
+
+
+def setback_verdict(eur_month: float | None, drop: float, enabled: bool) -> str:
+    """Is the setback worth it in a room? "off", "unknown", "little", "fair" or "worth"."""
+    if not enabled:
+        return "off"
+    if eur_month is None:
+        return "unknown"
+    if eur_month < 1.0 or drop < 0.3:
+        return "little"
+    if eur_month < 3.0:
+        return "fair"
+    return "worth"
+
+
 def night_drop(delta_t: float, cooling: float, offset: float, hours: float) -> float:
     """How far the room actually cools during the night (°C)."""
     if delta_t <= 0 or hours <= 0:
@@ -453,6 +518,7 @@ def build_advice(rooms: list[RoomInput], house: HouseInput) -> dict[str, Any]:
                 "dag warmteverlies. Een vuistregel is 3–4 % gas per halve graad; deze schatting "
                 "gebruikt het verschil tussen binnen en buiten van de laatste dagen.",
                 confidence=_confidence(rooms, calibrated),
+                action={"kind": "comfort_shift", "label": "Alles 0,5 °C lager", "delta": -0.5},
             ),
             whole_day * gas,
         )
@@ -479,6 +545,12 @@ def build_advice(rooms: list[RoomInput], house: HouseInput) -> dict[str, Any]:
                     f"{_fmt(lower)} °C lager levert naar schatting het bedrag hiernaast op.",
                     room_id=r.room_id,
                     confidence=_confidence([r], calibrated),
+                    action={
+                        "kind": "comfort_shift",
+                        "label": f"{r.name} {_fmt(lower)} °C lager",
+                        "delta": -lower,
+                        "room_ids": [r.room_id],
+                    },
                 ),
                 per_day,
             )
@@ -564,6 +636,34 @@ def build_advice(rooms: list[RoomInput], house: HouseInput) -> dict[str, Any]:
                 confidence="laag",
             ),
             0.03 * gas,
+        )
+    # ---- setback per room: does it pay off? ---------------------------
+    for r in rooms:
+        check = _setback_check(r, house, shares, factor)
+        if not check or check["verdict"] != "little" or check["estimated_model"]:
+            continue
+        slow = check["reheat_hours"] >= 0.5 * check["window_hours"]
+        b.add(
+            Tip(
+                f"setback-little-{r.room_id}",
+                "night",
+                f"{r.name}: verlaging levert weinig op",
+                f"Volgens het geleerde model koelt {r.name} in een verlaging maar ongeveer "
+                f"{_fmt(check['drop'])} °C af"
+                + (
+                    f" en duurt het opwarmen daarna {_fmt(check['reheat_hours'])} uur, dus de "
+                    f"verwarming staat maar {_fmt(check['off_hours'])} van de "
+                    f"{_fmt(check['window_hours'])} uur uit"
+                    if slow
+                    else ""
+                )
+                + f". Dat scheelt ongeveer € {_fmt(check['eur_month'] or 0, 2)} per maand. "
+                "Overwegen: de verlaging hier uitzetten (rustiger voor vloer en ketel, en geen "
+                "koude ochtend), of alleen verlagen op momenten dat je lang weg bent.",
+                room_id=r.room_id,
+                confidence="redelijk" if r.confidence < 70 else "goed",
+                priority=0.08,
+            )
         )
     return _result(b, rooms, house, shares, predicted, factor, measured)
 
@@ -674,6 +774,7 @@ def _result(b, rooms, house, shares, predicted, factor, measured) -> dict[str, A
         },
         "rooms": [
             {
+                "setback_check": _setback_check(r, house, shares, factor),
                 "room_id": r.room_id,
                 "name": r.name,
                 "day_target": r.day_target,
@@ -690,4 +791,33 @@ def _result(b, rooms, house, shares, predicted, factor, measured) -> dict[str, A
             }
             for r in rooms
         ],
+    }
+
+
+def _setback_check(
+    room: RoomInput, house: HouseInput, shares: dict[str, float], factor: float
+) -> dict[str, Any] | None:
+    """Per room: how far it cools, how long the heating is off and what it saves."""
+    if house.outdoor_mean is None:
+        return None
+    delta = _delta(room, house.outdoor_mean)
+    if not delta:
+        return None
+    effect = setback_effect(
+        delta, _k(room), room.offset, room.night_hours, room.heat_rate or 0.0, room.optimum_start
+    )
+    enabled = house.master_enabled and room.setback_enabled
+    m3_month = eur_month = None
+    gas = house.heating_gas_per_day
+    if gas and room.room_id in shares:
+        m3_month = effect["degree_hours"] / (24 * delta) * shares[room.room_id] * gas * factor * 30
+        eur_month = m3_month * house.gas_price
+    return {
+        **{key: round(value, 2) for key, value in effect.items()},
+        "window_hours": round(room.night_hours, 2),
+        "offset": room.offset,
+        "m3_month": round(m3_month, 2) if m3_month is not None else None,
+        "eur_month": round(eur_month, 2) if eur_month is not None else None,
+        "verdict": setback_verdict(eur_month, effect["drop"], enabled),
+        "estimated_model": not room.cooling,
     }

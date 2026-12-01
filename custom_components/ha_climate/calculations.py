@@ -7,6 +7,7 @@ tested in isolation.
 from __future__ import annotations
 
 from collections import deque
+import math
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -625,3 +626,137 @@ def hourly_comparison(
     summary["net"] = cum_expected - cum_gas
     summary["setback_and_recovery"] = summary["setback"]["saved"] + summary["recovery"]["saved"]
     return {"hours": rows, "summary": summary}
+
+
+# ---------------------------------------------------------------------------
+# Humidity
+# ---------------------------------------------------------------------------
+def saturation_pressure(temperature: float) -> float:
+    """Saturation vapour pressure over water in hPa (Magnus formula)."""
+    return 6.112 * math.exp(17.62 * temperature / (243.12 + temperature))
+
+
+def dew_point(temperature: float | None, humidity: float | None) -> float | None:
+    """Dew point in °C of air with this temperature and relative humidity."""
+    if temperature is None or humidity is None or humidity <= 0:
+        return None
+    gamma = math.log(min(humidity, 100.0) / 100) + 17.62 * temperature / (243.12 + temperature)
+    return 243.12 * gamma / (17.62 - gamma)
+
+
+def surface_humidity(
+    temperature: float | None,
+    humidity: float | None,
+    outdoor: float | None,
+    f_rsi: float = 0.7,
+) -> tuple[float | None, float | None]:
+    """Estimate (temperature, relative humidity) at the coldest inside wall surface.
+
+    The surface temperature follows from the temperature factor
+    f_Rsi = (T_surface − T_out) / (T_in − T_out). The air near the wall has the
+    same amount of water vapour, so its relative humidity rises as it cools.
+    """
+    if temperature is None or humidity is None or outdoor is None:
+        return None, None
+    if outdoor >= temperature:
+        return temperature, min(100.0, humidity)
+    wall = outdoor + f_rsi * (temperature - outdoor)
+    rh = humidity * saturation_pressure(temperature) / saturation_pressure(wall)
+    return wall, min(100.0, rh)
+
+
+def humidity_status(
+    humidity: float | None,
+    surface: float | None,
+    low: float = 40.0,
+    high: float = 60.0,
+    warning: float = 70.0,
+    mold: float = 80.0,
+) -> str | None:
+    """Classify the humidity of a room: dry, ok, humid, condensation risk or mould risk."""
+    if humidity is None:
+        return None
+    if surface is not None and surface >= mold:
+        return "mold"
+    if surface is not None and surface >= warning:
+        return "risk"
+    if humidity > high:
+        return "humid"
+    if humidity < low:
+        return "dry"
+    return "ok"
+
+
+# ---------------------------------------------------------------------------
+# Comfort temperatures
+# ---------------------------------------------------------------------------
+def _clamp_temp(value: float, low: float = 5.0, high: float = 30.0) -> float:
+    return round(min(high, max(low, value)), 1)
+
+
+def shift_comfort(
+    day_temp: float | None,
+    loop_temps: dict[str, float] | None,
+    current: float | None,
+    delta: float,
+) -> tuple[float | None, dict[str, float]]:
+    """Shift the comfort temperature(s) of a room by ``delta``.
+
+    A room without its own day temperature follows its thermostats; it gets a
+    day temperature of ``current`` (the comfort temperature of the thermostats
+    without an own value) + delta, so the change sticks: the night setback
+    restores to it in the morning.
+    """
+    loops = {k: _clamp_temp(v + delta) for k, v in (loop_temps or {}).items()}
+    if day_temp is not None:
+        return _clamp_temp(day_temp + delta), loops
+    if current is not None:
+        return _clamp_temp(current + delta), loops
+    return None, loops
+
+
+def loop_comfort(
+    entity_id: str, day_temp: float | None, loop_temps: dict[str, float] | None
+) -> float | None:
+    """Comfort temperature of one thermostat: its own value, else the room's."""
+    value = (loop_temps or {}).get(entity_id)
+    return float(value) if value is not None else day_temp
+
+
+def absolute_humidity(temperature: float | None, humidity: float | None) -> float | None:
+    """Water vapour in the air in g/m³."""
+    if temperature is None or humidity is None:
+        return None
+    vapour = saturation_pressure(temperature) * min(max(humidity, 0.0), 100.0) / 100  # hPa
+    return 216.7 * vapour / (273.15 + temperature)
+
+
+def ventilation_effect(
+    indoor_temp: float | None,
+    indoor_rh: float | None,
+    outdoor_temp: float | None,
+    outdoor_rh: float | None,
+    margin: float = 5.0,
+) -> dict | None:
+    """What airing does to a room's humidity.
+
+    Outdoor air brought inside warms up to the room temperature; its relative
+    humidity then follows from its (unchanged) absolute humidity. Cold outdoor
+    air is usually dry once warmed, even when it is 90 % outside.
+    Returns the absolute humidity inside/outside, the relative humidity the
+    room would get with fully replaced air, and a verdict: "dries", "neutral"
+    or "wetter".
+    """
+    inside = absolute_humidity(indoor_temp, indoor_rh)
+    outside = absolute_humidity(outdoor_temp, outdoor_rh)
+    if inside is None or outside is None or indoor_temp is None or indoor_rh is None:
+        return None
+    saturated = absolute_humidity(indoor_temp, 100.0)
+    after = min(100.0, 100 * outside / saturated)
+    if after < indoor_rh - margin:
+        verdict = "dries"
+    elif after > indoor_rh + margin:
+        verdict = "wetter"
+    else:
+        verdict = "neutral"
+    return {"indoor_abs": inside, "outdoor_abs": outside, "after": after, "verdict": verdict}

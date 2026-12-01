@@ -10,6 +10,8 @@ NAME: Final = "HA Climate"
 
 # --- Configuration keys -----------------------------------------------------
 CONF_OUTDOOR_SENSOR: Final = "outdoor_sensor"
+# Optional outdoor humidity sensor (ventilation advice per room).
+CONF_OUTDOOR_HUMIDITY: Final = "outdoor_humidity_sensor"
 CONF_GAS_SENSOR: Final = "gas_sensor"
 CONF_GAS_PRICE: Final = "gas_price"
 CONF_GAS_PRICE_ENTITY: Final = "gas_price_entity"
@@ -36,6 +38,12 @@ CONF_ROOM_VALVES: Final = "valves"
 CONF_ROOM_USE_GLOBAL: Final = "use_global_night"
 CONF_ROOM_SELECT: Final = "room"
 CONF_DAY_TEMP: Final = "day_temp"
+# Optional comfort (day) temperature per thermostat: {"climate.x": 20.5}.
+# Overrides the room's day temperature for that loop.
+CONF_LOOP_TEMPS: Final = "loop_temps"
+# Optional humidity sensors of a room; without them the humidity attribute of
+# the thermostats (current_humidity) is used when available.
+CONF_ROOM_HUMIDITY: Final = "humidity_sensors"
 CONF_NIGHT_TEMP: Final = "night_temp"
 CONF_COMFORT_TIME: Final = "comfort_time"
 CONF_OPTIMUM_START: Final = "optimum_start"
@@ -43,6 +51,32 @@ CONF_OPTIMUM_START: Final = "optimum_start"
 # Outside these periods the room is lowered (replaces the night window).
 CONF_PERIODS: Final = "periods"
 MAX_PERIODS: Final = 6
+
+# Airco control per room: "manual" (not controlled), "schedule" (on during the
+# comfort periods) or "presence" (on while someone is there).
+CONF_AIRCO_MODE: Final = "airco_mode"
+AIRCO_MODES: Final = ("manual", "schedule", "presence")
+# Optional occupancy sensors of a room (motion / occupancy / presence / door).
+CONF_ROOM_OCCUPANCY: Final = "occupancy_sensors"
+CONF_OCCUPANCY_TIMEOUT: Final = "occupancy_timeout"  # minutes without presence
+CONF_AIRCO_BOOST: Final = "airco_boost"  # hours an airco stays on after "Ik ben er"
+DEFAULT_OCCUPANCY_TIMEOUT: Final = 30
+DEFAULT_AIRCO_BOOST: Final = 2.0
+# An airco in schedule mode switches on this long before a comfort period.
+AIRCO_SCHEDULE_LEAD: Final = 30  # minutes
+
+# Away / vacation.
+CONF_AWAY_ENTITIES: Final = "away_entities"  # person / device_tracker / binary_sensor …
+CONF_AWAY_DELAY: Final = "away_delay"  # minutes everybody must be gone
+CONF_AWAY_OFFSET: Final = "away_offset"  # °C relative to comfort while away
+CONF_VACATION_TEMP: Final = "vacation_temp"  # °C during a vacation
+CONF_AWAY_AIRCOS_OFF: Final = "away_aircos_off"
+# Per room: °C lower while not everybody is home (0 = stay on comfort).
+CONF_PARTIAL_OFFSET: Final = "partial_offset"
+DEFAULT_AWAY_DELAY: Final = 60
+DEFAULT_AWAY_OFFSET: Final = -2.0
+DEFAULT_VACATION_TEMP: Final = 15.0
+HOME_STATES: Final = frozenset({"home", "on"})
 
 CONF_FIREPLACE_CLIMATE: Final = "fireplace_climate"
 CONF_FIREPLACE_TEMP_SENSOR: Final = "fireplace_temp_sensor"
@@ -131,5 +165,17 @@ PANEL_TITLE: Final = "HA Climate"
 # --- Services ---------------------------------------------------------------
 SERVICE_RECALCULATE_BASELINE: Final = "recalculate_baseline"
 ATTR_CONFIG_ENTRY_ID: Final = "config_entry_id"
+
+# Humidity: comfortable band and the surface humidity at which mould can grow
+# (ISO 13788: 80 % at the coldest surface for several days).
+HUMIDITY_LOW: Final = 40.0
+HUMIDITY_HIGH: Final = 60.0
+SURFACE_RH_WARNING: Final = 70.0
+SURFACE_RH_MOLD: Final = 80.0
+# Temperature factor of a typical outside wall / corner (0.65 = Dutch minimum
+# for new buildings, older houses are often lower near thermal bridges).
+DEFAULT_F_RSI: Final = 0.7
+# Room traces for the panel (sparklines and room detail chart).
+TRACE_MAX_HOURS: Final = 168
 
 HEATING_ACTIONS: Final = frozenset({"heating", "preheating"})
