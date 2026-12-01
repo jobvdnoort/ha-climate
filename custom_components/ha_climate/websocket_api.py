@@ -30,6 +30,19 @@ from .const import (
     CONF_ROOM_HUMIDITY,
     CONF_OUTDOOR_HUMIDITY,
     TRACE_MAX_HOURS,
+    AIRCO_MODES,
+    CONF_AIRCO_BOOST,
+    CONF_AIRCO_MODE,
+    CONF_AWAY_AIRCOS_OFF,
+    CONF_AWAY_DELAY,
+    CONF_AWAY_ENTITIES,
+    CONF_AWAY_OFFSET,
+    CONF_OCCUPANCY_TIMEOUT,
+    CONF_ROOM_OCCUPANCY,
+    CONF_VACATION_TEMP,
+    DEFAULT_AWAY_DELAY,
+    DEFAULT_AWAY_OFFSET,
+    DEFAULT_VACATION_TEMP,
     CONF_FIREPLACE_CLIMATE,
     CONF_FIREPLACE_TEMP_SENSOR,
     CONF_FIREPLACE_THRESHOLD,
@@ -75,6 +88,11 @@ RELOAD_TIMEOUT = 30
 
 SETTING_KEYS = (
     CONF_OUTDOOR_SENSOR,
+    CONF_AWAY_ENTITIES,
+    CONF_AWAY_DELAY,
+    CONF_AWAY_OFFSET,
+    CONF_VACATION_TEMP,
+    CONF_AWAY_AIRCOS_OFF,
     CONF_OUTDOOR_HUMIDITY,
     CONF_GAS_SENSOR,
     CONF_GAS_PRICE,
@@ -110,6 +128,10 @@ ROOM_KEYS = (
     CONF_PERIODS,
     CONF_LOOP_TEMPS,
     CONF_ROOM_HUMIDITY,
+    CONF_AIRCO_MODE,
+    CONF_ROOM_OCCUPANCY,
+    CONF_OCCUPANCY_TIMEOUT,
+    CONF_AIRCO_BOOST,
 )
 
 
@@ -151,6 +173,10 @@ ROOM_SCHEMA = vol.Schema(
         vol.Optional(CONF_NIGHT_TEMP): _TEMP,
         vol.Optional(CONF_LOOP_TEMPS): _LOOP_TEMPS,
         vol.Optional(CONF_ROOM_HUMIDITY): [vol.Match(r"^sensor\.[a-z0-9_]+$")],
+        vol.Optional(CONF_AIRCO_MODE): vol.In(AIRCO_MODES),
+        vol.Optional(CONF_ROOM_OCCUPANCY): [vol.Match(r"^(binary_sensor|input_boolean)\.[a-z0-9_]+$")],
+        vol.Optional(CONF_OCCUPANCY_TIMEOUT): vol.All(vol.Coerce(int), vol.Range(min=1, max=720)),
+        vol.Optional(CONF_AIRCO_BOOST): vol.All(vol.Coerce(float), vol.Range(min=0.25, max=24)),
         vol.Optional(CONF_COMFORT_TIME): _time,
         vol.Optional(CONF_OPTIMUM_START): bool,
         vol.Optional(CONF_PERIODS): vol.All(
@@ -164,6 +190,13 @@ SETTINGS_SCHEMA = vol.Schema(
     {
         vol.Optional(CONF_OUTDOOR_SENSOR): vol.Match(r"^sensor\.[a-z0-9_]+$"),
         vol.Optional(CONF_OUTDOOR_HUMIDITY): _SENSOR,
+        vol.Optional(CONF_AWAY_ENTITIES): [
+            vol.Match(r"^(person|device_tracker|binary_sensor|input_boolean|group)\.[a-z0-9_]+$")
+        ],
+        vol.Optional(CONF_AWAY_DELAY): vol.All(vol.Coerce(int), vol.Range(min=0, max=1440)),
+        vol.Optional(CONF_AWAY_OFFSET): vol.All(vol.Coerce(float), vol.Range(min=-10, max=0)),
+        vol.Optional(CONF_VACATION_TEMP): vol.All(vol.Coerce(float), vol.Range(min=5, max=25)),
+        vol.Optional(CONF_AWAY_AIRCOS_OFF): bool,
         vol.Optional(CONF_GAS_SENSOR): vol.Match(r"^sensor\.[a-z0-9_]+$"),
         vol.Optional(CONF_GAS_PRICE): vol.Any(
             None, vol.All(vol.Coerce(float), vol.Range(min=0, max=10))
@@ -219,6 +252,8 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_room_trace,
         ws_comfort_set,
         ws_comfort_shift,
+        ws_presence,
+        ws_airco_presence,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -329,6 +364,8 @@ def _room_payload(coordinator: HaClimateCoordinator, room: dict[str, Any]) -> di
         "valve": _round(measured["valve"], 1),
         "valve_max": _round(measured["valve_max"], 1),
         "airco_active": measured["airco_active"],
+        "airco_control": coordinator.airco_status(room) if measured["aircos"] else None,
+        "occupancy": room.get(CONF_ROOM_OCCUPANCY) or [],
         "model": {
             "cooling_coefficient": _round(estimate.cooling_coefficient, 4),
             "heating_power": _round(estimate.heating_power),
@@ -376,6 +413,11 @@ async def ws_state(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
         (CONF_GAS_FIXED_COSTS_UNIT, DEFAULT_FIXED_COSTS_UNIT),
         (CONF_DD_INDOOR_CORRECTION, False),
         (CONF_DD_REFERENCE_TEMP, DEFAULT_DD_REFERENCE_TEMP),
+        (CONF_AWAY_ENTITIES, []),
+        (CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY),
+        (CONF_AWAY_OFFSET, DEFAULT_AWAY_OFFSET),
+        (CONF_VACATION_TEMP, DEFAULT_VACATION_TEMP),
+        (CONF_AWAY_AIRCOS_OFF, True),
     ):
         if settings.get(key) is None:
             settings[key] = default
@@ -392,6 +434,7 @@ async def ws_state(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
             "master": coordinator.master_enabled,
             "outdoor_temperature": coordinator.outdoor_temperature(),
             "outdoor_humidity": coordinator.outdoor_humidity(),
+            "presence": coordinator.presence(),
             "energy": asdict(coordinator.data) if coordinator.data else None,
             "baseline": {
                 "m3_per_degree_day": baseline.m3_per_degree_day if baseline else None,
@@ -498,8 +541,8 @@ def _validate_room(
     ):
         return "Er bestaat al een ruimte met deze naam."
     climates = room.get(CONF_ROOM_CLIMATES) or []
-    if not climates:
-        return "Kies minimaal één vloerverwarmingslus."
+    if not climates and not room.get(CONF_ROOM_AIRCOS):
+        return "Kies minimaal één vloerverwarmingslus of airco."
     periods = room.get(CONF_PERIODS) or []
     if any(p["start"] == p["end"] for p in periods):
         return "Een comfortblok moet een begin- en eindtijd hebben die verschillen."
@@ -957,6 +1000,8 @@ async def ws_comfort_shift(hass, connection, msg, entry: HaClimateConfigEntry) -
             if own.get(e) is None
         ]
         known = [v for v in following if v is not None]
+        if not room.get(CONF_ROOM_CLIMATES):  # airco-only room
+            known = [v for v in [coordinator.comfort_temperature(room)] if v is not None]
         day, loops = shift_comfort(
             room.get(CONF_DAY_TEMP),
             own,
@@ -976,3 +1021,57 @@ async def ws_comfort_shift(hass, connection, msg, entry: HaClimateConfigEntry) -
         return f"Comforttemperatuur {sign}{amount} °C ({len(changed)} kamer{'s' if len(changed) != 1 else ''})"
 
     await _async_save_comfort(hass, connection, msg, entry, updates, describe)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_climate/presence/set",
+        vol.Optional("entry_id"): str,
+        vol.Required("mode"): vol.In(["auto", "home", "away", "vacation"]),
+        vol.Optional("until"): vol.Any(None, str),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_entry
+async def ws_presence(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
+    """Home / away / vacation by hand, or back to automatic."""
+    until = None
+    if msg.get("until"):
+        until = dt_util.parse_datetime(msg["until"])
+        if until is None:
+            connection.send_error(msg["id"], "invalid", "Ongeldige datum/tijd")
+            return
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=dt_util.get_default_time_zone())
+        if until <= dt_util.now():
+            connection.send_error(msg["id"], "invalid", "Kies een moment in de toekomst")
+            return
+    if msg["mode"] == "vacation" and until is None:
+        connection.send_error(msg["id"], "invalid", "Kies tot wanneer de vakantie duurt")
+        return
+    await entry.runtime_data.async_set_presence(msg["mode"], until)
+    connection.send_result(msg["id"], entry.runtime_data.presence())
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_climate/airco/presence",
+        vol.Optional("entry_id"): str,
+        vol.Required("room_id"): str,
+        vol.Required("hours"): vol.All(vol.Coerce(float), vol.Range(min=0, max=24)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_entry
+async def ws_airco_presence(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
+    """"Ik ben er": run the aircos of a room for some hours (0 = off)."""
+    coordinator = entry.runtime_data
+    if (room := _room_or_error(connection, msg, coordinator)) is None:
+        return
+    if not room.get(CONF_ROOM_AIRCOS):
+        connection.send_error(msg["id"], "invalid", "Deze kamer heeft geen airco")
+        return
+    await coordinator.async_airco_presence(room, msg["hours"])
+    connection.send_result(msg["id"], coordinator.airco_status(room))

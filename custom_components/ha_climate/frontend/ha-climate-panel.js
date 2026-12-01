@@ -17,7 +17,10 @@ const TABS = [
 const STATUS = {
   heating: { label: "Verwarmen", color: "#ff7043" },
   preheating: { label: "Voorverwarmen", color: "#ffa726" },
-  setback: { label: "Nachtverlaging", color: "#5c6bc0" },
+  setback: { label: "Verlaagd", color: "#5c6bc0" },
+  away: { label: "Afwezig", color: "#7e57c2" },
+  vacation: { label: "Vakantie", color: "#26a69a" },
+  cooling: { label: "Koelen", color: "#29b6f6" },
   fireplace: { label: "Openhaard actief", color: "#e53935" },
   idle: { label: "Op temperatuur", color: "#43a047" },
   off: { label: "Uit", color: "#9e9e9e" },
@@ -501,6 +504,10 @@ class HaClimatePanel extends HTMLElement {
     if (room.status === "setback") return { icon: ICONS.moon, text: `Verlaagd${room.preheat.next_heating_start ? ` · opwarmen vanaf ${timeOf(room.preheat.next_heating_start)}` : ""}` };
     if (room.status === "preheating") return { icon: ICONS.clock, text: `Voorverwarmen naar ${fmt(room.comfort_temperature, 1, "°C")}` };
     if (room.status === "fireplace") return { icon: ICONS.fire, text: "Openhaard brandt – niet in het model" };
+    const ac = room.airco_control;
+    if (ac?.until) return { icon: ICONS.snow, text: `Airco aan tot ${timeOf(ac.until)}` };
+    if (room.status === "away" || room.status === "vacation") return { icon: ICONS.walk, text: room.status === "away" ? "Verlaagd: iedereen weg" : "Vakantiestand" };
+    if (ac && ac.mode === "presence") return { icon: ICONS.walk, text: ac.occupied ? "Iemand aanwezig" : ac.occupied === false ? "Niemand aanwezig" : "Aan met “Ik ben er”" };
     if (room.airco_active) return { icon: ICONS.snow, text: "Airco actief" };
     if (s.optimum_start && room.preheat.next_heating_start) return { icon: ICONS.clock, text: `Optimum start ${timeOf(room.preheat.next_heating_start)}` };
     if (!room.enabled || !this._state.master) return { icon: ICONS.pause, text: "Verlaging uit" };
@@ -548,6 +555,7 @@ class HaClimatePanel extends HTMLElement {
         : `<div class="grid rooms">${rooms.map((r) => this._renderRoomCard(r)).join("")}</div>`;
     return `
       <div class="pills">${chips}</div>
+      ${this._renderPresence()}
       <div class="bar">
         <label class="switch-label">
           <label class="switch"><input type="checkbox" data-action="master" ${s.master ? "checked" : ""} ${admin ? "" : "disabled"}><span class="slider"></span></label>
@@ -562,6 +570,45 @@ class HaClimatePanel extends HTMLElement {
         ${admin ? '<button class="btn" data-action="add-room">+ Kamer</button>' : ""}
       </div>
       ${body}`;
+  }
+
+  /* Home / away / vacation: automatic from the trackers, or chosen by hand. */
+  _renderPresence() {
+    const p = this._state.presence;
+    if (!p) return "";
+    const admin = this._admin;
+    const people = p.people || [];
+    const PM = {
+      home: { label: "Thuis", color: "#43a047", icon: ICONS.home },
+      away: { label: "Afwezig", color: STATUS.away.color, icon: ICONS.walk },
+      vacation: { label: "Vakantie", color: STATUS.vacation.color, icon: ICONS.plane },
+    };
+    const cur = PM[p.mode] || PM.home;
+    let detail;
+    if (p.source === "manual") {
+      detail = `Handmatig${p.until ? ` tot ${dateTimeLabel(p.until)}` : " tot je het terugzet"}`;
+      if (p.mode === "vacation") detail += " · opwarmen begint op tijd vóór je terugkomt";
+    } else if (p.source === "auto") {
+      const away = people.filter((x) => !x.home).length;
+      detail = p.mode === "away"
+        ? `Iedereen weg sinds ${timeOf(p.since)}`
+        : p.away_at
+          ? `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`
+          : `${people.length - away} van ${people.length} thuis`;
+    } else {
+      detail = "Stel personen in onder Instellingen om automatisch te verlagen als iedereen weg is";
+    }
+    const seg = (mode, label) => `<button class="seg ${(p.source === "manual" ? p.mode : p.source === "auto" ? "auto" : "") === mode ? "active" : ""}" data-action="presence" data-mode="${mode}" ${admin ? "" : "disabled"}>${label}</button>`;
+    return `<div class="card presence" style="--pc:${cur.color}">
+      <div class="pr-icon"><svg viewBox="0 0 24 24"><path d="${cur.icon}"/></svg></div>
+      <div class="pr-main"><div><b>${cur.label}</b>${people.length ? ` <span class="muted small">${people.map((x) => `${x.home ? "●" : "○"} ${esc(x.name)}`).join(" · ")}</span>` : ""}</div>
+        <div class="muted small">${esc(detail)}</div></div>
+      ${admin ? `<div class="pr-actions">
+        <div class="segmented small">${people.length ? seg("auto", "Automatisch") : ""}${seg("home", "Thuis")}${seg("away", "Afwezig")}${seg("vacation", "Vakantie…")}</div>
+        ${this._vacationForm ? `<div class="vac-form"><input type="datetime-local" name="vacation_until" value="${esc(this._vacationForm)}">
+          <button class="btn small" data-action="vacation-save">Vakantie tot dan</button><button class="btn text small" data-action="vacation-cancel">Annuleren</button></div>` : ""}
+      </div>` : ""}
+    </div>`;
   }
 
   _renderRoomCard(room) {
@@ -583,7 +630,7 @@ class HaClimatePanel extends HTMLElement {
             <span class="huge">${fmt(room.current_temperature, 1)}</span><span class="deg">°C</span>
             ${this._humidityChip(room)}
           </div>
-          <div class="rc-target setpoint" data-room-setpoint="${room.id}">
+          ${room.loops.length ? `<div class="rc-target setpoint" data-room-setpoint="${room.id}">
             <div class="muted small"><span class="sp-label">Doel nu</span></div>
             <div class="thermo">
               ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="-0.5" aria-label="Doeltemperatuur lager">−</button>` : ""}
@@ -591,7 +638,7 @@ class HaClimatePanel extends HTMLElement {
                 <span class="sp-value">${fmt(this._pendingTemp[room.id] ?? room.target_temperature, 1)}</span><small>°C</small></button>
               ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="0.5" aria-label="Doeltemperatuur hoger">+</button>` : ""}
             </div>
-          </div>
+          </div>` : `<div class="rc-target"><div class="muted small">Airco-kamer</div><div class="muted small">${esc(AIRCO_MODE_LABEL[room.airco_control?.mode] || "")}</div></div>`}
         </div>
         <div class="spark">${trace ? sparkline(trace, warm ? status.color : "var(--muted)") : '<div class="spark-empty"></div>'}
           ${hint ? `<span class="spark-hint"><svg viewBox="0 0 24 24"><path d="${hint.icon}"/></svg>${esc(hint.text)}</span>` : ""}</div>
@@ -606,9 +653,9 @@ class HaClimatePanel extends HTMLElement {
           <label class="switch small-switch" title="Verlaging voor deze kamer">
             <input type="checkbox" data-action="room-enable" data-room="${room.id}" ${room.enabled ? "checked" : ""} ${admin ? "" : "disabled"}>
             <span class="slider"></span></label>
-          <span class="muted small">Verlaging</span>
+          <span class="muted small">${room.loops.length ? "Verlaging" : "Aansturing"}</span>
           <span class="spacer"></span>
-          <span class="muted small" title="Betrouwbaarheid van het geleerde kamermodel">Model ${fmt(room.model.confidence, 0)}%</span>
+          ${room.loops.length ? `<span class="muted small" title="Betrouwbaarheid van het geleerde kamermodel">Model ${fmt(room.model.confidence, 0)}%</span>` : ""}
           <button class="btn text small" data-action="open-room" data-room="${room.id}">Details</button>
         </div>
       </div>`;
@@ -726,6 +773,7 @@ class HaClimatePanel extends HTMLElement {
               <div class="lr-main"><div>Verlaging voor deze kamer</div><div class="muted small">${this._state.master ? "" : "staat uit voor alle thermostaten · "}HA Climate verlaagt deze kamer volgens het schema</div></div>
               <label class="switch"><input type="checkbox" data-action="room-enable" data-room="${room.id}" ${room.enabled ? "checked" : ""} ${admin ? "" : "disabled"}><span class="slider"></span></label></div>
           </div>
+          ${room.loops.length ? this._renderSetbackCheck(room) : ""}
           ${room.aircos && room.aircos.length ? `<div class="card">${this._renderAirco(room, admin)}</div>` : ""}
           <div class="card">
             <h3>Model</h3>
@@ -738,6 +786,43 @@ class HaClimatePanel extends HTMLElement {
           </div>
         </div>
       </div>`;
+  }
+
+  /* Is the setback worth it in this room? From the learned model and the gas of the last days. */
+  _renderSetbackCheck(room) {
+    const r = this._advice?.rooms?.find((x) => x.room_id === room.id);
+    const c = r?.setback_check;
+    if (!this._advice) return `<div class="card"><h3>Loont de verlaging?</h3><div class="spinner"></div></div>`;
+    if (!c) return `<div class="card"><h3>Loont de verlaging?</h3><p class="muted small">Nog niet te berekenen: er is een baseline en buitentemperatuur nodig.</p></div>`;
+    const slow = c.reheat_hours >= 0.5 * c.window_hours;
+    const total = Math.max(0.01, c.window_hours);
+    const offPct = Math.min(100, (c.off_hours / total) * 100);
+    const reheatPct = Math.min(100 - offPct, (c.reheat_hours / total) * 100);
+    const advice = {
+      worth: "Deze verlaging levert duidelijk wat op.",
+      fair: "Levert iets op. Eerder beginnen of dieper verlagen helpt hier alleen als de kamer ook echt verder afkoelt.",
+      little: slow
+        ? "Deze kamer is te traag: hij koelt nauwelijks af en het opwarmen kost bijna de hele verlaging. Overweeg de verlaging hier uit te zetten, of alleen te verlagen als je lang weg bent."
+        : "Levert weinig op: de kamer koelt nauwelijks af. Overweeg de verlaging hier uit te zetten.",
+      off: "De verlaging staat uit voor deze kamer. Hieronder wat hij zou opleveren.",
+      unknown: "Nog geen bedrag: de baseline is nog niet bekend.",
+    }[c.verdict];
+    return `<div class="card">
+      <div class="card-head"><h3>Loont de verlaging?</h3>${setbackVerdictChip(c)}</div>
+      <div class="sb-bar" title="Verlaagd venster van ${fmt(c.window_hours, 1)} uur">
+        <span class="sb-off" style="width:${offPct}%">${offPct > 22 ? `uit ${fmt(c.off_hours, 1)} u` : ""}</span>
+        <span class="sb-heat" style="width:${reheatPct}%">${reheatPct > 22 ? `opwarmen ${fmt(c.reheat_hours, 1)} u` : ""}</span>
+      </div>
+      <div class="info">
+        <div><span class="muted">Koelt af</span><b>${fmt(c.drop, 1, "°C")}</b><span class="muted small">van ${fmt(Math.abs(c.offset), 1)} °C ingesteld</span></div>
+        <div><span class="muted">Verwarming uit</span><b>${fmt(c.off_hours, 1)} u</b><span class="muted small">van ${fmt(c.window_hours, 1)} u verlaagd</span></div>
+        <div><span class="muted">Opwarmen</span><b>${fmt(c.reheat_hours, 1)} u</b></div>
+        <div><span class="muted">Levert op</span><b>${c.eur_month === null ? "–" : `${euro(c.eur_month)} / mnd`}</b><span class="muted small">${c.m3_month === null ? "" : fmt(c.m3_month, 1, "m³")}</span></div>
+      </div>
+      <p class="muted small">${esc(advice)}${c.estimated_model ? " (Nog geen geleerd model: gerekend met een gemiddelde vloerverwarmingskamer.)" : ""}
+        Verlagen kost nooit extra warmte: elk uur dat de kamer koeler is lekt er minder weg. Maar bij een trage kamer is dat verschil klein,
+        en bij een warmtepomp of een ketel die lang op hoge temperatuur opwarmt kan het rendement het voordeel opeten.</p>
+    </div>`;
   }
 
   /* Does airing dry the room? Compares the water in the air inside and outside. */
@@ -859,8 +944,18 @@ class HaClimatePanel extends HTMLElement {
       .join("");
     const mode = room.aircos.find((a) => a.available)?.hvac_mode;
     const btn = (m, label) => `<button class="seg ${mode === (m === "boost" ? "heat" : m) ? "active" : ""}" data-action="airco-mode" data-room="${room.id}" data-mode="${m}" ${admin ? "" : "disabled"}>${label}</button>`;
+    const ac = room.airco_control || { mode: "manual" };
+    const controlled = ac.mode !== "manual";
+    const presenceRow = controlled ? `<div class="airco-ctl">
+        <span class="muted small">${esc(AIRCO_MODE_LABEL[ac.mode])}${ac.until ? ` · aan tot ${timeOf(ac.until)}` : ""}${ac.occupied === true ? " · iemand aanwezig" : ""}</span>
+        ${admin ? (ac.until || ac.on
+          ? `<button class="btn text small" data-action="airco-presence" data-room="${room.id}" data-hours="0">Uit</button>`
+          : "")
+          + `<button class="btn tonal small" data-action="airco-presence" data-room="${room.id}" data-hours="${ac.boost_hours}">Ik ben er · ${fmt(ac.boost_hours, ac.boost_hours % 1 ? 1 : 0)} u</button>` : ""}
+      </div>` : "";
     return `<div class="airco">
-      <div class="airco-head"><span class="airco-title">❄ Airco ${room.airco_active ? '<span class="chip" style="--chip:#29b6f6">actief · niet in model</span>' : ""}</span>
+      ${presenceRow}
+      <div class="airco-head"><span class="airco-title">❄ Airco ${room.airco_active && room.loops.length ? '<span class="chip" style="--chip:#29b6f6">actief · niet in model</span>' : ""}</span>
         ${admin && room.aircos.some((a) => a.available) ? `<span class="thermo small" data-airco-setpoint="${room.id}">
           <button class="step-btn" data-action="airco-temp" data-room="${room.id}" data-delta="-0.5" aria-label="Airco lager">−</button>
           <button class="sp-btn" data-action="edit-temp" data-kind="airco" data-room="${room.id}" title="Klik om een temperatuur in te typen">
@@ -917,7 +1012,8 @@ class HaClimatePanel extends HTMLElement {
           <label class="field"><span>Vloerverwarmingslussen</span>
             <input id="climate-filter" type="search" placeholder="Zoeken…"></label>
           <div class="checklist" id="climate-list">${list || '<p class="muted">Geen climate-entiteiten gevonden.</p>'}</div>
-          <label class="field"><span>Airco's (koelen / snel bijverwarmen) – optioneel</span></label>
+          <p class="muted small">Een kamer met alleen een airco (bijv. zolder of kantoor)? Laat de lussen leeg en kies hieronder de airco.</p>
+          <label class="field"><span>Airco's – optioneel</span></label>
           <div class="checklist short" id="airco-list">${climates
             .map((c) => {
               const used = usedElsewhere.has(c.id);
@@ -926,7 +1022,26 @@ class HaClimatePanel extends HTMLElement {
                 <span>${esc(c.name)}<br><small class="muted">${esc(c.id)}${used ? " · in andere kamer" : ""}</small></span></label>`;
             })
             .join("")}</div>
-          <p class="muted small">Airco's doen niet mee met nachtverlaging, schema's of optimum start. Als een airco verwarmt of koelt, wordt die periode uitgesloten van het vloerverwarmingsmodel.</p>
+          <label class="field"><span>Airco aansturen</span>
+            <select id="airco-mode">
+              ${Object.entries(AIRCO_MODE_LABEL).map(([v, l]) => `<option value="${v}" ${(room.config?.airco_mode || "manual") === v ? "selected" : ""}>${l}</option>`).join("")}
+            </select></label>
+          <p class="muted small"><b>Handmatig</b>: HA Climate zet de airco niet aan (wel uit als iedereen weg is, zie Instellingen).
+            <b>Volgens schema</b>: verwarmt naar de comforttemperatuur tijdens de comfortperiodes van het schema (30 min vooraf), daarbuiten uit.
+            <b>Bij aanwezigheid</b>: aan zolang er iemand is (bewegingssensor) of na <i>Ik ben er</i>; uit als er een tijd niemand is.
+            Met de hand aangezet gaat hij ook vanzelf weer uit. Alleen verwarmen in het stookseizoen; koelen blijft handmatig.</p>
+          <div class="form-grid">
+            <label class="field"><span>Uit na zoveel min zonder beweging</span><input id="occupancy-timeout" type="number" min="1" max="720" value="${room.config?.occupancy_timeout ?? 30}"></label>
+            <label class="field"><span>“Ik ben er” / met de hand aan: uren</span><input id="airco-boost" type="number" step="0.5" min="0.5" max="24" value="${room.config?.airco_boost ?? 2}"></label>
+          </div>
+          <label class="field"><span>Aanwezigheidssensoren – optioneel</span></label>
+          <div class="checklist short" id="occupancy-list">${this._entities((x) => x.entity_id.startsWith("binary_sensor.") && ["motion", "occupancy", "presence", "door", "opening"].includes(x.attributes.device_class))
+            .sort((a, b) => Number(matches(b)) - Number(matches(a)) || a.name.localeCompare(b.name))
+            .map((c) => `<label class="check" data-name="${esc(c.name.toLowerCase())} ${esc(c.id)}">
+                <input type="checkbox" name="occupancy" value="${esc(c.id)}" ${(room.config?.occupancy_sensors || []).includes(c.id) ? "checked" : ""}>
+                <span>${esc(c.name)}<br><small class="muted">${esc(c.id)} · ${esc(this._hass.states[c.id]?.state ?? "–")}</small></span></label>`)
+            .join("") || '<p class="muted small">Geen bewegings- of aanwezigheidssensoren gevonden. Zonder sensor werkt “Ik ben er”.</p>'}</div>
+          <p class="muted small">Als een airco verwarmt of koelt in een kamer met vloerverwarming, wordt die periode uitgesloten van het vloerverwarmingsmodel.</p>
           <label class="field"><span>Klepstand / stelgraad-sensoren (%) – optioneel</span></label>
           <div class="checklist short" id="valve-list">${valveSensors.length ? valveSensors
             .map((c) => {
@@ -1467,6 +1582,7 @@ class HaClimatePanel extends HTMLElement {
         <td>${fmt(r.measured, 1, "°C")}</td>
         <td>${r.share !== null && r.share !== undefined ? fmt(r.share * 100, 0, "%") : "–"}</td>
         <td>${fmt(r.night_drop, 1, "°C")}${r.estimated_model ? ' <span class="muted small">(aanname)</span>' : ""}</td>
+        <td>${setbackVerdictChip(r.setback_check)}</td>
       </tr>`)
       .join("");
     return `
@@ -1484,7 +1600,7 @@ class HaClimatePanel extends HTMLElement {
       <div class="card">
         <h3>Per kamer – afgelopen ${basis.days} dagen</h3>
         <div class="table-wrap"><table class="ranking">
-          <thead><tr><th>Kamer</th><th>Overdag ingesteld</th><th>'s Nachts ingesteld</th><th>Gemeten</th><th>Aandeel gas</th><th>Afkoeling per nacht</th></tr></thead>
+          <thead><tr><th>Kamer</th><th>Overdag ingesteld</th><th>'s Nachts ingesteld</th><th>Gemeten</th><th>Aandeel gas</th><th>Afkoeling per nacht</th><th>Verlaging levert</th></tr></thead>
           <tbody>${rooms}</tbody></table></div>
         <p class="muted small">Ingestelde en gemeten temperaturen komen uit de recorder (tijdgewogen gemiddelde). Het aandeel gas is geschat uit het aantal lussen
           en het verschil tussen binnen en buiten. De afkoeling per nacht volgt uit het geleerde model van de kamer; zonder model wordt een gemiddelde
@@ -1732,6 +1848,25 @@ class HaClimatePanel extends HTMLElement {
           <p class="muted small">Geldt voor alle kamers. Per kamer afwijken of optimum start aanzetten doe je op het tabblad Schema's.</p>
         </section>
         <section class="card">
+          <h3>Afwezig &amp; vakantie</h3>
+          <p class="muted small">Kies de personen (of trackers) van het huishouden. Zijn ze allemaal langer dan de wachttijd weg, dan gaat de verwarming lager;
+            komt er iemand thuis, dan meteen terug naar comfort. Een tracker zonder status telt als thuis. Zonder personen kun je
+            <i>Afwezig</i> en <i>Vakantie</i> met de hand kiezen op het tabblad Kamers.</p>
+          <div class="checklist short" id="away-list">${this._entities((x) => /^(person|device_tracker)\./.test(x.entity_id))
+            .map((c) => `<label class="check"><input type="checkbox" name="away_entity" value="${esc(c.id)}" ${(st.away_entities || []).includes(c.id) ? "checked" : ""} ${dis}>
+              <span>${esc(c.name)}<br><small class="muted">${esc(c.id)} · ${esc(this._hass.states[c.id]?.state ?? "–")}</small></span></label>`)
+            .join("") || '<p class="muted small">Geen person- of device_tracker-entiteiten gevonden.</p>'}</div>
+          <div class="form-grid">
+            <label class="field"><span>Wachttijd (min) voor verlagen</span><input name="away_delay" type="number" min="0" max="1440" value="${st.away_delay}" ${dis}></label>
+            <label class="field"><span>Verlaging bij afwezig (°C)</span><input name="away_offset" type="number" step="0.5" min="-10" max="0" value="${st.away_offset}" ${dis}></label>
+            <label class="field"><span>Temperatuur bij vakantie (°C)</span><input name="vacation_temp" type="number" step="0.5" min="5" max="25" value="${st.vacation_temp}" ${dis}></label>
+          </div>
+          <label class="check inline"><input type="checkbox" name="away_aircos_off" ${st.away_aircos_off !== false ? "checked" : ""} ${dis}>
+            <span>Airco's uitzetten als iedereen weg is</span></label>
+          <p class="muted small">Met de wachttijd (bijv. 60 min) verlaagt een rondje met de hond niets. Vloerverwarming reageert traag: korte afwezigheid levert weinig op,
+            een werkdag wel. Bij vakantie begint het opwarmen op tijd vóór de terugkomst (zoals optimum start).</p>
+        </section>
+        <section class="card">
           <h3>4 · Besparing meten</h3>
           <div class="form-grid">
             <label class="field"><span>Meten vanaf</span><input name="savings_start" type="date" value="${esc(st.savings_start || "")}" ${dis}></label>
@@ -1840,7 +1975,7 @@ class HaClimatePanel extends HTMLElement {
     const filter = root.getElementById("climate-filter");
     filter?.addEventListener("input", () => {
       const q = filter.value.toLowerCase();
-      root.querySelectorAll("#climate-list .check, #airco-list .check, #valve-list .check, #humidity-list .check").forEach((el) => {
+      root.querySelectorAll("#climate-list .check, #airco-list .check, #valve-list .check, #humidity-list .check, #occupancy-list .check").forEach((el) => {
         el.style.display = el.dataset.name.includes(q) ? "" : "none";
       });
     });
@@ -1878,6 +2013,7 @@ class HaClimatePanel extends HTMLElement {
         this._tab = "rooms";
         this._render();
         this.scrollIntoView?.({ block: "start" });
+        if (!this._advice) this._loadAdvice().then(() => this._tab === "rooms" && this._detail && !this._editing && this._render());
         await this._loadDetailTrace();
         break;
       case "close-room":
@@ -1896,6 +2032,39 @@ class HaClimatePanel extends HTMLElement {
         this._saveTab();
         this._render();
         break;
+      case "presence": {
+        const mode = el.dataset.mode;
+        if (mode === "vacation") {
+          const d = new Date(Date.now() + 7 * 86400000);
+          d.setHours(17, 0, 0, 0);
+          const pad = (n) => String(n).padStart(2, "0");
+          this._vacationForm = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T17:00`;
+          this._render();
+          break;
+        }
+        const labels = { auto: "Aanwezigheid: automatisch", home: "Thuis: alles op comfort", away: "Afwezig: verlaagd tot je terug bent" };
+        await this._call({ type: "ha_climate/presence/set", mode }, labels[mode]);
+        break;
+      }
+      case "vacation-cancel":
+        this._vacationForm = null;
+        this._render();
+        break;
+      case "vacation-save": {
+        const value = this.shadowRoot.querySelector('[name="vacation_until"]')?.value;
+        if (!value) break;
+        const res = await this._call({ type: "ha_climate/presence/set", mode: "vacation", until: value }, `Vakantie tot ${value.replace("T", " ")}`);
+        if (res) {
+          this._vacationForm = null;
+          this._render();
+        }
+        break;
+      }
+      case "airco-presence": {
+        const hours = Number(el.dataset.hours);
+        await this._call({ type: "ha_climate/airco/presence", room_id: el.dataset.room, hours }, hours > 0 ? `Airco aan voor ${fmt(hours, hours % 1 ? 1 : 0)} uur` : "Airco uit");
+        break;
+      }
       case "sort":
         this._prefs.sort = el.value;
         this._savePrefs();
@@ -2304,7 +2473,17 @@ class HaClimatePanel extends HTMLElement {
     }
     const valves = [...root.querySelectorAll('#valve-list input[name="valve"]:checked')].map((i) => i.value);
     const humidity_sensors = [...root.querySelectorAll('#humidity-list input[name="humidity"]:checked')].map((i) => i.value);
-    const room = { name, climates, aircos, valves, humidity_sensors };
+    const occupancy_sensors = [...root.querySelectorAll('#occupancy-list input[name="occupancy"]:checked')].map((i) => i.value);
+    if (!climates.length && !aircos.length) {
+      this._toast("Kies minstens één vloerverwarmingslus of airco", true);
+      return;
+    }
+    const room = {
+      name, climates, aircos, valves, humidity_sensors, occupancy_sensors,
+      airco_mode: root.getElementById("airco-mode").value,
+      occupancy_timeout: numOrNull(root.getElementById("occupancy-timeout").value) ?? 30,
+      airco_boost: numOrNull(root.getElementById("airco-boost").value) ?? 2,
+    };
     if (this._dialog.room?.id) room.id = this._dialog.room.id;
     const result = await this._call({ type: "ha_climate/room/save", room }, room.id ? "Kamer opgeslagen" : "Kamer toegevoegd");
     if (result) {
@@ -2372,6 +2551,11 @@ class HaClimatePanel extends HTMLElement {
       night_start: get("night_start"),
       night_end: get("night_end"),
       night_offset: numOrNull(get("night_offset")),
+      away_entities: [...form.querySelectorAll('[name="away_entity"]:checked')].map((i) => i.value),
+      away_delay: numOrNull(get("away_delay")) ?? 60,
+      away_offset: numOrNull(get("away_offset")) ?? -2,
+      vacation_temp: numOrNull(get("vacation_temp")) ?? 15,
+      away_aircos_off: form.querySelector('[name="away_aircos_off"]').checked,
       fireplace_climate: get("fireplace_climate") || null,
       fireplace_temp_sensor: get("fireplace_temp_sensor") || null,
       fireplace_threshold: numOrNull(get("fireplace_threshold")),
@@ -2416,7 +2600,22 @@ const ICONS = {
   brain: "M21.33,12.91C21.42,14.46 20.71,15.95 19.44,16.86L20.21,18.35C20.44,18.8 20.47,19.33 20.27,19.8C20.08,20.27 19.69,20.64 19.21,20.8L18.42,21.05C18.25,21.11 18.06,21.14 17.88,21.14C17.37,21.14 16.89,20.91 16.56,20.5L14.44,18C13.55,17.85 12.71,17.47 12,16.9C11.5,17.05 11,17.13 10.5,17.13C9.62,17.13 8.74,16.86 8,16.34C7.47,16.5 6.93,16.57 6.38,16.56C5.59,16.57 4.81,16.41 4.08,16.11C2.65,15.47 1.7,14.07 1.65,12.5C1.57,11.78 1.69,11.05 2,10.39C1.71,9.64 1.68,8.82 1.93,8.06C2.3,7.11 3,6.32 3.87,5.82C4.45,4.13 6.08,3 7.87,3.12C9.47,1.62 11.92,1.46 13.7,2.75C14.12,2.64 14.56,2.58 15,2.58C16.36,2.55 17.65,3.15 18.5,4.22C20.54,4.75 22,6.57 22.08,8.69C22.13,9.8 21.83,10.89 21.22,11.82C21.29,12.18 21.33,12.54 21.33,12.91Z",
   valve: "M22,11H16.83L18.24,9.59L16.83,8.17L13,12L16.83,15.83L18.24,14.41L16.83,13H22V11M2,11H7.17L5.76,9.59L7.17,8.17L11,12L7.17,15.83L5.76,14.41L7.17,13H2V11Z",
   wind: "M4,10A1,1 0 0,1 3,9A1,1 0 0,1 4,8H12A2,2 0 0,0 14,6A2,2 0 0,0 12,4C11.45,4 10.95,4.22 10.59,4.59C10.2,5 9.56,5 9.17,4.59C8.78,4.2 8.78,3.56 9.17,3.17C9.9,2.45 10.9,2 12,2A4,4 0 0,1 16,6A4,4 0 0,1 12,10H4M19,12A1,1 0 0,0 20,11A1,1 0 0,0 19,10C18.72,10 18.47,10.11 18.29,10.29C17.9,10.68 17.27,10.68 16.88,10.29C16.5,9.9 16.5,9.27 16.88,8.88C17.42,8.34 18.17,8 19,8A3,3 0 0,1 22,11A3,3 0 0,1 19,14H5A1,1 0 0,1 4,13A1,1 0 0,1 5,12H19M18,18H4A1,1 0 0,1 3,17A1,1 0 0,1 4,16H18A3,3 0 0,1 21,19A3,3 0 0,1 18,22C17.17,22 16.42,21.66 15.88,21.12C15.5,20.73 15.5,20.1 15.88,19.71C16.27,19.32 16.9,19.32 17.29,19.71C17.47,19.89 17.72,20 18,20A1,1 0 0,0 19,19A1,1 0 0,0 18,18Z",
+  walk: "M14.12,10H19V8.2H15.38L13.38,4.87C13.08,4.37 12.54,4.03 11.92,4.03C11.74,4.03 11.58,4.06 11.42,4.11L6,5.8V11H7.8V7.33L9.91,6.67L6,22H7.8L10.67,13.89L13,17V22H14.8V15.59L12.31,11.05L13.04,8.18M14,3.8C15,3.8 15.8,3 15.8,2C15.8,1 15,0.2 14,0.2C13,0.2 12.2,1 12.2,2C12.2,3 13,3.8 14,3.8Z",
+  plane: "M20.56 3.91C21.15 4.5 21.15 5.45 20.56 6.03L16.67 9.92L18.79 19.11L17.38 20.53L13.5 13.1L9.6 17L9.96 19.47L8.89 20.53L7.13 17.35L3.94 15.58L5 14.5L7.5 14.87L11.37 11L3.94 7.09L5.36 5.68L14.55 7.8L18.44 3.91C19 3.33 20 3.33 20.56 3.91Z",
   power: "M16.56,5.44L15.11,6.89C16.84,7.94 18,9.83 18,12A6,6 0 0,1 12,18A6,6 0 0,1 6,12C6,9.83 7.16,7.94 8.88,6.88L7.44,5.44C5.36,6.88 4,9.28 4,12A8,8 0 0,0 12,20A8,8 0 0,0 20,12C20,9.28 18.64,6.88 16.56,5.44M13,3H11V13H13",
+};
+
+const AIRCO_MODE_LABEL = { manual: "Handmatig", schedule: "Volgens schema", presence: "Bij aanwezigheid" };
+
+const dateTimeLabel = (iso) => {
+  if (!iso) return "–";
+  const d = new Date(iso);
+  const opts = { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" };
+  try {
+    return d.toLocaleString("nl-NL", SERVER_TZ ? { ...opts, timeZone: SERVER_TZ } : opts);
+  } catch (err) {
+    return d.toLocaleString("nl-NL", opts);
+  }
 };
 
 const HUMIDITY = {
@@ -2432,6 +2631,18 @@ const toMinutes = (hm) => {
   return (h || 0) * 60 + (m || 0);
 };
 const nowMinutes = (iso) => toMinutes((iso || "").slice(11, 16));
+
+function setbackVerdictChip(c) {
+  if (!c) return '<span class="muted">–</span>';
+  const V = {
+    worth: ["Loont", "#43a047"],
+    fair: ["Matig", "#ffa726"],
+    little: ["Weinig", "#e53935"],
+    off: ["Uit", "#9e9e9e"],
+    unknown: ["Onbekend", "#9e9e9e"],
+  }[c.verdict] || ["–", "#9e9e9e"];
+  return `<span class="chip" style="--chip:${V[1]}">${V[0]}${c.eur_month !== null && c.eur_month !== undefined ? ` · ${euro(c.eur_month)}/mnd` : ""}</span>`;
+}
 
 /** Comfort segments of today as [start, end] minutes (0–1440). */
 function comfortSegments(room, state) {
@@ -3093,6 +3304,21 @@ const STYLE = `
   table.room-table .hum { margin: 0; }
   .spark-cell { width: 120px; }
   button.link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-weight: 500; cursor: pointer; text-align: left; }
+  /* ----- presence ----- */
+  .card.presence { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 12px;
+    box-shadow: inset 4px 0 0 var(--pc); }
+  .pr-icon { width: 40px; height: 40px; border-radius: 50%; display: flex; align-items: center; justify-content: center; flex: none;
+    background: color-mix(in srgb, var(--pc) 18%, transparent); }
+  .pr-icon svg { width: 22px; height: 22px; fill: var(--pc); }
+  .pr-main { flex: 1; min-width: 200px; }
+  .pr-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+  .vac-form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .vac-form input { width: auto; padding: 6px 8px; }
+  .airco-ctl { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+  .sb-bar { display: flex; height: 22px; border-radius: 6px; overflow: hidden; background: var(--comfort-c); margin: 4px 0 10px; font-size: 11px; }
+  .sb-bar span { display: flex; align-items: center; justify-content: center; white-space: nowrap; overflow: hidden; }
+  .sb-off { background: var(--lowered-c); }
+  .sb-heat { background: repeating-linear-gradient(135deg, #ffa72666 0 4px, transparent 4px 8px); }
   /* ----- room detail ----- */
   .detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
   .detail-head h2 { margin: 0; font-weight: 400; font-size: 22px; }
@@ -3145,6 +3371,8 @@ const STYLE = `
     .content { padding: 8px; }
     .grid.wide { grid-template-columns: 1fr; }
     .detail-grid { grid-template-columns: 1fr; }
+    .pr-actions { align-items: stretch; width: 100%; }
+    .pr-actions .segmented { overflow-x: auto; }
     .pills { flex-wrap: nowrap; overflow-x: auto; margin: 0 -8px 12px; padding: 0 8px; scrollbar-width: none; }
     .huge { font-size: 40px; }
     .huge.xl { font-size: 52px; }

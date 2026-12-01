@@ -52,6 +52,28 @@ Per kamer kun je vochtsensoren koppelen (kamer bewerken); zonder sensor gebruikt
 
 Optioneel stel je onder *Instellingen → Meters* een **buitenluchtvochtigheid**-sensor in. HA Climate vergelijkt dan per kamer de hoeveelheid water in de lucht (g/m³) binnen en buiten en rekent uit hoe vochtig buitenlucht wordt als hij binnen opwarmt. Op de kamerpagina staat of **luchten de kamer droger maakt**, weinig uitmaakt of juist vochtiger maakt (koude buitenlucht van 90 % is opgewarmd vaak maar 35–40 %). De buitenvochtigheid staat ook in de chip *Buiten* en als stippellijn in de vochtgrafiek.
 
+## Afwezig en vakantie
+
+Onder *Instellingen → Afwezig & vakantie* kies je de personen (`person` of `device_tracker`) van het huishouden. Zijn ze **allemaal** langer weg dan de **wachttijd** (standaard 60 min, zodat een rondje met de hond niets doet), dan gaan alle kamers met vloerverwarming de **verlaging bij afwezig** (standaard −2 °C) omlaag. Komt er iemand thuis, dan gaat alles direct terug naar comfort. Een tracker die *unavailable* of *unknown* is telt als thuis: liever warm dan koud. Valt afwezig samen met de nachtverlaging, dan geldt de laagste van de twee.
+
+Op het tabblad **Kamers** staat een balk met de huidige stand (*Thuis / Afwezig / Vakantie*, wie er thuis is, en "verlagen om … als niemand terugkomt") en knoppen **Automatisch / Thuis / Afwezig / Vakantie…**. Zo werkt het ook zonder trackers. **Vakantie tot …** zet alle kamers op de vakantietemperatuur (standaard 15 °C) en begint per kamer op tijd weer met opwarmen, met dezelfde berekening als optimum start. Optioneel gaan **airco's uit** als iedereen weg is (ook airco's die je zelf aanstuurt). WebSocket: `ha_climate/presence/set` (`mode`: `auto`/`home`/`away`/`vacation`, `until`).
+
+## Airco per kamer
+
+Een kamer kan nu ook **alleen een airco** hebben (bijv. zolder of kantoor): laat de vloerverwarmingslussen leeg. Per kamer met airco kies je hoe HA Climate de airco aanstuurt:
+
+| Stand | Werking |
+|---|---|
+| **Handmatig** (standaard) | HA Climate zet de airco niet aan; wel uit als iedereen weg is (instelbaar) |
+| **Volgens schema** | verwarmt naar de comforttemperatuur tijdens de comfortperiodes van het schema van de kamer (30 min vooraf aan), daarbuiten uit |
+| **Bij aanwezigheid** | aan zolang een bewegings-/aanwezigheidssensor iemand ziet, en tot *N* minuten daarna; zonder sensor met de knop **Ik ben er** (standaard 2 uur) |
+
+Een airco die je in een aangestuurde kamer met de hand aanzet, telt als *Ik ben er*: hij gaat vanzelf weer uit als er een tijd niemand is. **Uit** op de kaart zet hem direct uit en negeert de sensor even. Alleen verwarmen wordt automatisch gedaan, in het stookseizoen (buiten onder de stookgrens); koelen blijft handmatig. Airco-kamers doen niet mee met het gasmodel, de besparing en de tips. WebSocket: `ha_climate/airco/presence` (`room_id`, `hours`, 0 = uit).
+
+## Loont de verlaging?
+
+Per kamer rekent HA Climate met het geleerde model (afkoel- en opwarmsnelheid) hoe een verlagingsvenster verloopt: hoe ver de kamer echt afkoelt, hoe lang de verwarming uit staat (met optimum start begint het opwarmen eerder, dus bij een trage kamer staat hij maar kort uit), hoe lang het opwarmen duurt en wat dat per maand oplevert. Het oordeel (**Loont / Matig / Weinig**) staat op de kamerpagina en in de tabel op *Tips*; bij *Weinig* volgt een tip om de verlaging daar uit te zetten. Verlagen kost nooit extra warmte (elk uur koeler lekt er minder weg), maar bij een trage vloer is de winst klein. Bij een warmtepomp, of een ketel die lang op hoge aanvoertemperatuur opwarmt, kan het lagere rendement het voordeel opeten.
+
 ## Configuratie (volledig via de UI)
 
 Bij het toevoegen kies je:

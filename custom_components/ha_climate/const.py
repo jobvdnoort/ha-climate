@@ -52,6 +52,30 @@ CONF_OPTIMUM_START: Final = "optimum_start"
 CONF_PERIODS: Final = "periods"
 MAX_PERIODS: Final = 6
 
+# Airco control per room: "manual" (not controlled), "schedule" (on during the
+# comfort periods) or "presence" (on while someone is there).
+CONF_AIRCO_MODE: Final = "airco_mode"
+AIRCO_MODES: Final = ("manual", "schedule", "presence")
+# Optional occupancy sensors of a room (motion / occupancy / presence / door).
+CONF_ROOM_OCCUPANCY: Final = "occupancy_sensors"
+CONF_OCCUPANCY_TIMEOUT: Final = "occupancy_timeout"  # minutes without presence
+CONF_AIRCO_BOOST: Final = "airco_boost"  # hours an airco stays on after "Ik ben er"
+DEFAULT_OCCUPANCY_TIMEOUT: Final = 30
+DEFAULT_AIRCO_BOOST: Final = 2.0
+# An airco in schedule mode switches on this long before a comfort period.
+AIRCO_SCHEDULE_LEAD: Final = 30  # minutes
+
+# Away / vacation.
+CONF_AWAY_ENTITIES: Final = "away_entities"  # person / device_tracker / binary_sensor …
+CONF_AWAY_DELAY: Final = "away_delay"  # minutes everybody must be gone
+CONF_AWAY_OFFSET: Final = "away_offset"  # °C relative to comfort while away
+CONF_VACATION_TEMP: Final = "vacation_temp"  # °C during a vacation
+CONF_AWAY_AIRCOS_OFF: Final = "away_aircos_off"
+DEFAULT_AWAY_DELAY: Final = 60
+DEFAULT_AWAY_OFFSET: Final = -2.0
+DEFAULT_VACATION_TEMP: Final = 15.0
+HOME_STATES: Final = frozenset({"home", "on"})
+
 CONF_FIREPLACE_CLIMATE: Final = "fireplace_climate"
 CONF_FIREPLACE_TEMP_SENSOR: Final = "fireplace_temp_sensor"
 CONF_FIREPLACE_THRESHOLD: Final = "fireplace_threshold"

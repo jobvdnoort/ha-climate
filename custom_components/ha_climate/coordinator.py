@@ -110,6 +110,22 @@ from .const import (
     CONF_DAY_TEMP,
     CONF_LOOP_TEMPS,
     CONF_OUTDOOR_HUMIDITY,
+    AIRCO_SCHEDULE_LEAD,
+    CONF_AIRCO_BOOST,
+    CONF_AIRCO_MODE,
+    CONF_AWAY_AIRCOS_OFF,
+    CONF_AWAY_DELAY,
+    CONF_AWAY_ENTITIES,
+    CONF_AWAY_OFFSET,
+    CONF_OCCUPANCY_TIMEOUT,
+    CONF_ROOM_OCCUPANCY,
+    CONF_VACATION_TEMP,
+    DEFAULT_AIRCO_BOOST,
+    DEFAULT_AWAY_DELAY,
+    DEFAULT_AWAY_OFFSET,
+    DEFAULT_OCCUPANCY_TIMEOUT,
+    DEFAULT_VACATION_TEMP,
+    HOME_STATES,
     CONF_ROOM_HUMIDITY,
     DEFAULT_F_RSI,
     HUMIDITY_HIGH,
@@ -306,6 +322,9 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         self._recalculate_lock = asyncio.Lock()
         self._unsub: list[CALLBACK_TYPE] = []
         self._setback_lock = asyncio.Lock()
+        self._away_since: datetime | None = None
+        # Last moment each occupancy sensor was seen "on" (since this start).
+        self._occupied_at: dict[str, datetime] = {}
         self.baseline: BaselineResult | None = None
         self._profile_cache: tuple[tuple, tuple[list[float], int] | None] | None = None
         self.baseline_updated: datetime | None = None
@@ -338,6 +357,11 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     def rooms(self) -> list[dict[str, Any]]:
         """Return the configured rooms."""
         return list(self.config.get(CONF_ROOMS, []))
+
+    @property
+    def floor_rooms(self) -> list[dict[str, Any]]:
+        """Rooms with floor heating loops (airco-only rooms have none)."""
+        return [room for room in self.rooms if room.get(CONF_ROOM_CLIMATES)]
 
     def room(self, room_id: str) -> dict[str, Any] | None:
         """Return a room by id."""
@@ -421,6 +445,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         stored.setdefault("savings_offset", 0.0)
         stored.setdefault("meter_start", {})
         stored.setdefault("baseline", None)
+        # Away / vacation override: {"mode": "home"|"away"|"vacation", "until": iso|None}
+        stored.setdefault("presence", None)
+        # Airco control per room: {"desired": bool|None, "until": iso|None}
+        stored.setdefault("airco", {})
         stored.setdefault(
             "installed_on",
             min([*stored["savings"].keys(), dt_util.now().date().isoformat()]),
@@ -516,7 +544,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         """Compare the night settings with the last known ones (any source)."""
         signature = {"global": self._night_description()}
         names = {}
-        for room in self.rooms:
+        for room in self.floor_rooms:
             signature[room[CONF_ROOM_ID]] = self._night_description(room)
             names[room[CONF_ROOM_ID]] = room[CONF_ROOM_NAME]
         previous = self._stored.get("night_signature")
@@ -545,7 +573,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             room[CONF_ROOM_ID]: (
                 self._night_description(room) if self.room_enabled(room[CONF_ROOM_ID]) else "uit"
             )
-            for room in self.rooms
+            for room in self.floor_rooms
         }
         return {"master": self.master_enabled, "global": self._night_description(), "rooms": rooms}
 
@@ -727,6 +755,11 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                     self.hass, boiler_tracked, self._async_boiler_state_changed
                 )
             )
+        occupancy = list({e for room in self.rooms for e in room.get(CONF_ROOM_OCCUPANCY) or []})
+        if occupancy:
+            self._unsub.append(
+                async_track_state_change_event(self.hass, occupancy, self._async_occupancy_changed)
+            )
         self._unsub.append(async_at_started(self.hass, self._async_started))
 
     async def _async_started(self, _hass: HomeAssistant) -> None:
@@ -735,7 +768,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         # New rooms (or a first start) learn right away from recorder history.
         pending = [
             room[CONF_ROOM_ID]
-            for room in self.rooms
+            for room in self.floor_rooms
             if not self.model(room[CONF_ROOM_ID]).backfill
         ]
         if pending:
@@ -819,6 +852,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             self._track_boiler(now, sample=True)
         self._learn(now)
         await self._async_evaluate_setback(now)
+        await self._async_evaluate_aircos(now)
         self.async_update_listeners()
 
     # ------------------------------------------------------------------
@@ -1002,9 +1036,15 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             "valves": valves,
             "valve": valve_mean,
             "valve_max": valve_max,
-            "current_temperature": _mean([loop["current_temperature"] for loop in available]),
-            "target_temperature": _mean([loop["target_temperature"] for loop in available]),
-            "heating": (any(a in HEATING_ACTIONS for a in actions) if actions else None),
+            "current_temperature": _mean([loop["current_temperature"] for loop in available])
+            if available
+            else _mean([a.get("current_temperature") for a in aircos if a.get("available")]),
+            "target_temperature": _mean([loop["target_temperature"] for loop in available])
+            if available
+            else _mean([a.get("target_temperature") for a in aircos if a.get("available")]),
+            "heating": (any(a in HEATING_ACTIONS for a in actions) if actions else None)
+            if loops
+            else any(a.get("hvac_action") in HEATING_ACTIONS for a in aircos),
             "airco_active": self._airco_active(aircos),
         }
 
@@ -1074,7 +1114,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         indoor: list[float] = []
         targets: list[float] = []
         comforts: list[float] = []
-        for room in self.rooms:
+        for room in self.floor_rooms:
             measured = self.room_measurements(room)
             if measured["current_temperature"] is not None:
                 indoor.append(measured["current_temperature"])
@@ -1219,7 +1259,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             room_state.pop(room_id)
             changed = True
 
+        presence = self.presence(now)
         for room_id, room in configured.items():
+            if not room.get(CONF_ROOM_CLIMATES):
+                continue  # airco-only room: see _async_evaluate_aircos
             schedule = self.schedule(room)
             window_start, restore_at, _ = self._night_window(room, now)
             state = room_state.setdefault(
@@ -1228,21 +1271,27 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             restored_at = dt_util.parse_datetime(state.get("restored_at") or "")
             already_restored = restored_at is not None and restored_at >= window_start
             switches_on = self.master_enabled and self.room_enabled(room_id)
-            wanted = (
+            night = (
                 switches_on
                 and window_start <= now < restore_at
                 and not already_restored
             )
-            if wanted and not state["active"]:
-                await self._async_apply_room(room, schedule, state)
+            away = self._room_away(room, presence, now)
+            mode = "+".join(m for m in ("night" if night else "", away or "") if m)
+            if mode and not state["active"]:
+                await self._async_apply_room(room, schedule, state, mode)
                 changed = True
-            elif not wanted and state["active"]:
+            elif mode and state.get("mode", "night") != mode:
+                await self._async_reapply_room(room, schedule, state, mode)
+                changed = True
+            elif not mode and state["active"]:
+                by_schedule = "night" in state.get("mode", "night")
                 await self._async_restore_room(state, schedule)
-                if switches_on:
+                if switches_on and by_schedule:
                     # Restored by the schedule: do not lower again this night.
                     state["restored_at"] = now.isoformat()
                 changed = True
-            if state["active"]:
+            if state["active"] and "night" in state.get("mode", "night"):
                 day = now.date().isoformat()
                 if day not in self._stored["setback_dates"]:
                     self._stored["setback_dates"].append(day)
@@ -1251,8 +1300,53 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         if changed:
             self._async_save()
 
+    def _lowered_target(
+        self, schedule: RoomSchedule, attributes: dict[str, Any], original: float, mode: str
+    ) -> float:
+        """Target of a loop while lowered for the night, away and/or a vacation."""
+        min_temp = _float_or_none(attributes.get(ATTR_MIN_TEMP))
+        step = _float_or_none(attributes.get(ATTR_TARGET_TEMP_STEP))
+        targets = []
+        if "night" in mode:
+            if schedule.night_temp is not None:
+                targets.append(
+                    max(schedule.night_temp, min_temp) if min_temp is not None else schedule.night_temp
+                )
+            else:
+                targets.append(setback_target(original, schedule.offset, min_temp, step))
+        if "vacation" in mode:
+            vacation = float(self.config.get(CONF_VACATION_TEMP) or DEFAULT_VACATION_TEMP)
+            targets.append(max(vacation, min_temp) if min_temp is not None else vacation)
+        elif "away" in mode:
+            offset = float(self.config.get(CONF_AWAY_OFFSET, DEFAULT_AWAY_OFFSET))
+            targets.append(setback_target(original, offset, min_temp, step))
+        return min(targets) if targets else original
+
+    async def _async_reapply_room(
+        self, room: dict[str, Any], schedule: RoomSchedule, state: dict[str, Any], mode: str
+    ) -> None:
+        """Change the reason of a running setback (e.g. night → away + night)."""
+        for entity_id, values in state.get("entities", {}).items():
+            climate = self.hass.states.get(entity_id)
+            if climate is None or climate.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                continue
+            current = _float_or_none(climate.attributes.get(ATTR_TEMPERATURE))
+            if current is not None and abs(current - values["applied"]) > 0.05:
+                continue  # changed by hand: the manual setting wins
+            target = min(
+                self._lowered_target(schedule, climate.attributes, values["original"], mode),
+                values["original"],
+            )
+            if target != current and await self._async_set_temperature(entity_id, target):
+                values["applied"] = target
+        state["mode"] = mode
+
     async def _async_apply_room(
-        self, room: dict[str, Any], schedule: RoomSchedule, state: dict[str, Any]
+        self,
+        room: dict[str, Any],
+        schedule: RoomSchedule,
+        state: dict[str, Any],
+        mode: str = "night",
     ) -> None:
         """Lower the target temperature of all loops in a room."""
         entities: dict[str, dict[str, float]] = {}
@@ -1267,20 +1361,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             original = _float_or_none(climate.attributes.get(ATTR_TEMPERATURE))
             if original is None:
                 continue
-            min_temp = _float_or_none(climate.attributes.get(ATTR_MIN_TEMP))
-            if schedule.night_temp is not None:
-                target = (
-                    max(schedule.night_temp, min_temp)
-                    if min_temp is not None
-                    else schedule.night_temp
-                )
-            else:
-                target = setback_target(
-                    original,
-                    schedule.offset,
-                    min_temp,
-                    _float_or_none(climate.attributes.get(ATTR_TARGET_TEMP_STEP)),
-                )
+            target = self._lowered_target(schedule, climate.attributes, original, mode)
             if target >= original:
                 # Already at or below the night temperature: nothing to lower.
                 entities[entity_id] = {"original": original, "applied": original}
@@ -1290,6 +1371,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         # Only mark as active when something was handled, otherwise retry next tick.
         state["active"] = bool(entities)
         state["entities"] = entities
+        state["mode"] = mode
         _LOGGER.debug("Night setback applied in %s: %s", room.get(CONF_ROOM_NAME), entities)
 
     async def _async_restore_room(
@@ -1367,17 +1449,12 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             current = _float_or_none(climate.attributes.get(ATTR_TEMPERATURE))
             if current is not None and abs(current - values["applied"]) > 0.05:
                 continue  # changed by hand tonight: the manual setting wins
-            min_temp = _float_or_none(climate.attributes.get(ATTR_MIN_TEMP))
-            if schedule.night_temp is not None:
-                applied = max(schedule.night_temp, min_temp) if min_temp is not None else schedule.night_temp
-            else:
-                applied = setback_target(
-                    comfort,
-                    schedule.offset,
-                    min_temp,
-                    _float_or_none(climate.attributes.get(ATTR_TARGET_TEMP_STEP)),
-                )
-            applied = min(applied, comfort)
+            applied = min(
+                self._lowered_target(
+                    schedule, climate.attributes, comfort, state.get("mode", "night")
+                ),
+                comfort,
+            )
             if applied != current and not await self._async_set_temperature(entity_id, applied):
                 continue
             values["original"] = comfort
@@ -1500,13 +1577,16 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         """Return a single status for a room."""
         room_id = room[CONF_ROOM_ID]
         measured = self.room_measurements(room)
+        if not measured["loops"]:
+            return self._airco_room_status(room, measured)
         if not any(loop.get("available") for loop in measured["loops"]):
             return "unavailable"
         if self.room_has_fireplace(room) and self.fireplace.active:
             return "fireplace"
         state = self._stored["room_state"].get(room_id, {})
         if state.get("active"):
-            return "setback"
+            mode = state.get("mode", "night")
+            return "vacation" if "vacation" in mode else "away" if "away" in mode else "setback"
         restored_at = dt_util.parse_datetime(state.get("restored_at") or "")
         schedule = self.schedule(room)
         if schedule.optimum_start and restored_at is not None:
@@ -1519,6 +1599,267 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         if all(loop.get("hvac_mode") == HVACMode.OFF for loop in measured["loops"]):
             return "off"
         return "idle"
+
+    # ------------------------------------------------------------------
+    # Away / vacation
+    # ------------------------------------------------------------------
+    def presence(self, now: datetime | None = None) -> dict[str, Any]:
+        """Return whether the house is home, away or on vacation, and why.
+
+        A manual choice wins until its end time. Otherwise the house is away
+        when every chosen person / tracker has been away for at least the
+        delay, so a short walk with the dog does not lower anything. Unknown or
+        unavailable trackers count as home (better warm than cold).
+        """
+        now = now or dt_util.now()
+        override = self._stored.get("presence")
+        if override:
+            until = dt_util.parse_datetime(override.get("until") or "")
+            if until is not None and until <= now:
+                self._stored["presence"] = override = None
+                self._async_save()
+        if override:
+            return {
+                "mode": override["mode"],
+                "source": "manual",
+                "until": override.get("until"),
+                "since": override.get("since"),
+                "away_at": None,
+                "people": self._people(),
+            }
+        people = self._people()
+        result = {"mode": "home", "source": "auto" if people else "none", "until": None,
+                  "since": None, "away_at": None, "people": people}
+        if not people or any(p["home"] for p in people):
+            self._away_since = None
+            return result
+        if self._away_since is None:
+            changed = [dt_util.parse_datetime(p["since"]) for p in people if p["since"]]
+            self._away_since = max([c for c in changed if c] or [now])
+        delay = timedelta(minutes=float(self.config.get(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY)))
+        result["since"] = self._away_since.isoformat()
+        if now - self._away_since >= delay:
+            result["mode"] = "away"
+        else:
+            result["away_at"] = (self._away_since + delay).isoformat()
+        return result
+
+    def _people(self) -> list[dict[str, Any]]:
+        people = []
+        for entity_id in self.config.get(CONF_AWAY_ENTITIES) or []:
+            state = self.hass.states.get(entity_id)
+            value = state.state if state else None
+            people.append(
+                {
+                    "entity_id": entity_id,
+                    "name": state.attributes.get("friendly_name", entity_id) if state else entity_id,
+                    "state": value,
+                    # Unknown counts as home: never lower because a tracker is offline.
+                    "home": value is None or value in HOME_STATES or value in (STATE_UNAVAILABLE, STATE_UNKNOWN),
+                    "since": state.last_changed.isoformat() if state else None,
+                }
+            )
+        return people
+
+    async def async_set_presence(self, mode: str, until: datetime | None = None) -> None:
+        """Choose home / away / vacation by hand, or "auto" to follow the trackers."""
+        if mode == "auto":
+            self._stored["presence"] = None
+        else:
+            self._stored["presence"] = {
+                "mode": mode,
+                "until": until.isoformat() if until else None,
+                "since": dt_util.now().isoformat(),
+            }
+        self.log_event(
+            "settings",
+            {"auto": "Aanwezigheid: automatisch", "home": "Aanwezigheid: thuis",
+             "away": "Afwezig ingeschakeld", "vacation": "Vakantie ingeschakeld"}[mode]
+            + (f" tot {dt_util.as_local(until).strftime('%d-%m %H:%M')}" if until else ""),
+        )
+        self._async_save()
+        await self._async_tick(dt_util.now())
+
+    def _room_away(self, room: dict[str, Any], presence: dict[str, Any], now: datetime) -> str | None:
+        """"away", "vacation" or None for one room (a vacation ends early enough to warm up)."""
+        mode = presence["mode"]
+        if mode == "away":
+            return "away"
+        if mode != "vacation":
+            return None
+        until = dt_util.parse_datetime(presence.get("until") or "")
+        if until is None:
+            return "vacation"
+        plan = self.preheat_plan(room)
+        lead = plan.lead if plan else timedelta(hours=6)
+        return "vacation" if now < until - lead else None
+
+    # ------------------------------------------------------------------
+    # Aircos: schedule / presence control
+    # ------------------------------------------------------------------
+    def occupied(self, room: dict[str, Any], now: datetime | None = None) -> bool | None:
+        """Someone is in the room: a sensor is on, or was on within the timeout.
+
+        None when the room has no occupancy sensors.
+        """
+        sensors = room.get(CONF_ROOM_OCCUPANCY) or []
+        if not sensors:
+            return None
+        now = now or dt_util.now()
+        timeout = timedelta(minutes=float(room.get(CONF_OCCUPANCY_TIMEOUT) or DEFAULT_OCCUPANCY_TIMEOUT))
+        for entity_id in sensors:
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state == STATE_ON:
+                return True
+            seen = self._occupied_at.get(entity_id)
+            if seen is not None and now - seen < timeout:
+                return True
+        return False
+
+    @callback
+    def _async_occupancy_changed(self, event: Event) -> None:
+        """Remember when a sensor was last on (it may switch off right after)."""
+        old, new = event.data.get("old_state"), event.data.get("new_state")
+        if (old is not None and old.state == STATE_ON) or (new is not None and new.state == STATE_ON):
+            self._occupied_at[event.data["entity_id"]] = dt_util.utcnow()
+
+    def airco_status(self, room: dict[str, Any]) -> dict[str, Any]:
+        """Control state of a room's aircos for the panel."""
+        stored = self._stored["airco"].get(room[CONF_ROOM_ID], {})
+        return {
+            "mode": room.get(CONF_AIRCO_MODE) or "manual",
+            "on": stored.get("desired"),
+            "until": stored.get("until"),
+            "occupied": self.occupied(room),
+            "boost_hours": float(room.get(CONF_AIRCO_BOOST) or DEFAULT_AIRCO_BOOST),
+        }
+
+    def _airco_comfort_now(self, room: dict[str, Any], now: datetime) -> bool:
+        """In schedule mode: is it (almost) a comfort period?"""
+        window_start, _, comfort = self._night_window(room, now, record=False)
+        switch_on = comfort - timedelta(minutes=AIRCO_SCHEDULE_LEAD)
+        return not (window_start <= now < switch_on)
+
+    def _airco_room_status(self, room: dict[str, Any], measured: dict[str, Any]) -> str:
+        aircos = [a for a in measured["aircos"] if a.get("available")]
+        if not aircos:
+            return "unavailable"
+        if any(a.get("hvac_action") in HEATING_ACTIONS for a in aircos):
+            return "heating"
+        if any(a.get("hvac_action") == "cooling" for a in aircos):
+            return "cooling"
+        if all(a.get("hvac_mode") == HVACMode.OFF for a in aircos):
+            presence = self.presence()
+            return presence["mode"] if presence["mode"] in ("away", "vacation") else "off"
+        return "idle"
+
+    async def async_airco_presence(self, room: dict[str, Any], hours: float) -> None:
+        """"Ik ben er": keep the aircos on for some hours (0 = switch off now)."""
+        state = self._stored["airco"].setdefault(room[CONF_ROOM_ID], {"desired": None, "until": None})
+        now = dt_util.now()
+        state["until"] = (now + timedelta(hours=hours)).isoformat() if hours > 0 else None
+        if hours <= 0:
+            # Switched off by hand: ignore the occupancy sensor for a while.
+            timeout = float(room.get(CONF_OCCUPANCY_TIMEOUT) or DEFAULT_OCCUPANCY_TIMEOUT)
+            state["stopped"] = now.isoformat()
+            state["quiet_until"] = (now + timedelta(minutes=timeout)).isoformat()
+        self._async_save()
+        await self._async_evaluate_aircos(now)
+        self.async_update_listeners()
+
+    async def _async_evaluate_aircos(self, now: datetime) -> None:
+        """Switch aircos on/off for rooms in schedule or presence mode.
+
+        Only changes are acted on, so a hand-made change stays until the next
+        change. An airco switched on by hand in a controlled room counts as
+        "Ik ben er" and goes off again once nobody is there.
+        """
+        presence = self.presence(now)["mode"]
+        away = presence in ("away", "vacation")
+        changed = False
+        for room in self.rooms:
+            aircos = room.get(CONF_ROOM_AIRCOS) or []
+            if not aircos:
+                continue
+            room_id = room[CONF_ROOM_ID]
+            state = self._stored["airco"].setdefault(room_id, {"desired": None, "until": None})
+            infos = [self._climate_info(e) for e in aircos]
+            running = any(
+                i.get("available") and i.get("hvac_mode") not in (HVACMode.OFF, None) for i in infos
+            )
+            mode = room.get(CONF_AIRCO_MODE) or "manual"
+            if mode == "manual" or not self.room_enabled(room_id):
+                if away and self.config.get(CONF_AWAY_AIRCOS_OFF, True):
+                    if running and not state.get("away_off"):
+                        await self._async_airco_switch(room, infos, False)
+                        self.log_event("airco", f"Airco {room[CONF_ROOM_NAME]} uit: iedereen weg", room_id)
+                    state["away_off"] = True
+                else:
+                    state["away_off"] = False
+                continue
+            until = dt_util.parse_datetime(state.get("until") or "")
+            if until is not None and until <= now:
+                state["until"] = until = None
+                changed = True
+            stopped = dt_util.parse_datetime(state.pop("stopped", None) or "")
+            quiet = dt_util.parse_datetime(state.get("quiet_until") or "")
+            if quiet is not None and quiet <= now:
+                state.pop("quiet_until", None)
+                quiet = None
+            if mode == "presence":
+                want = (quiet is None and bool(self.occupied(room, now))) or until is not None
+                if stopped is not None:
+                    want = False
+            else:
+                want = self._airco_comfort_now(room, now) or until is not None
+            want = want and not away
+            if running and not want and not state.get("desired") and stopped is None and not away:
+                # Switched on by hand: let it run, but switch it off when nobody is there.
+                boost = float(room.get(CONF_AIRCO_BOOST) or DEFAULT_AIRCO_BOOST)
+                state["until"] = (now + timedelta(hours=boost)).isoformat()
+                state["desired"] = True
+                changed = True
+                continue
+            if want != state.get("desired") or (stopped is not None and running):
+                await self._async_airco_switch(room, infos, want)
+                state["desired"] = want
+                changed = True
+        if changed:
+            self._async_save()
+
+    async def _async_airco_switch(
+        self, room: dict[str, Any], infos: list[dict[str, Any]], on: bool
+    ) -> None:
+        """Switch aircos off, or on to heat to the comfort temperature (heating season only)."""
+        if on:
+            outside = self.outdoor_temperature()
+            if outside is not None and outside >= self.heating_limit:
+                return  # no heating needed; cooling stays a manual choice
+            target = self.comfort_temperature(room)
+        for info in infos:
+            if not info.get("available"):
+                continue
+            entity_id = info["entity_id"]
+            try:
+                if not on:
+                    if info.get("hvac_mode") != HVACMode.OFF:
+                        await self._async_call_climate(
+                            SERVICE_SET_HVAC_MODE, entity_id, {ATTR_HVAC_MODE: HVACMode.OFF}
+                        )
+                    continue
+                modes = info.get("hvac_modes") or []
+                if modes and HVACMode.HEAT not in modes:
+                    continue
+                if info.get("hvac_mode") != HVACMode.HEAT:
+                    await self._async_call_climate(
+                        SERVICE_SET_HVAC_MODE, entity_id, {ATTR_HVAC_MODE: HVACMode.HEAT}
+                    )
+                temp = target if target is not None else info.get("target_temperature") or 20.0
+                await self._async_call_climate(
+                    SERVICE_SET_TEMPERATURE, entity_id, {ATTR_TEMPERATURE: temp}
+                )
+            except (HomeAssistantError, ValueError) as err:
+                _LOGGER.warning("Could not switch airco %s: %s", entity_id, err)
 
     # ------------------------------------------------------------------
     # Fireplace
@@ -1800,7 +2141,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     async def async_backfill_thermal(self, room_ids: list[str] | None = None) -> None:
         """Learn from the recorder history of the rooms' climate entities."""
         outdoor = self.config[CONF_OUTDOOR_SENSOR]
-        for room in self.rooms:
+        for room in self.floor_rooms:
             room_id = room[CONF_ROOM_ID]
             if room_ids is not None and room_id not in room_ids:
                 continue
@@ -1961,7 +2302,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         if moment.date().isoformat() not in self._stored["setback_dates"]:
             return 0.0
         total = lowered = 0
-        for room in self.rooms:
+        for room in self.floor_rooms:
             weight = max(1, len(room.get(CONF_ROOM_CLIMATES, [])))
             total += weight
             if not self.room_enabled(room[CONF_ROOM_ID]):
@@ -2059,7 +2400,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         cutoff = int((dt_util.utcnow() - timedelta(days=days)).timestamp())
         values = []
         info = {}
-        for room in self.rooms:
+        for room in self.floor_rooms:
             room_id = room[CONF_ROOM_ID]
             model = self.model(room_id)
             recent = [o for o in model.observations if o.start >= cutoff]
@@ -2134,7 +2475,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         start = end - timedelta(days=ADVICE_DAYS)
         ranking = {r["room_id"]: r["label"] for r in self.room_ranking()}
         rooms = []
-        for room in self.rooms:
+        for room in self.floor_rooms:
             room_id = room[CONF_ROOM_ID]
             schedule = self.schedule(room)
             series = [samples[e] for e in room.get(CONF_ROOM_CLIMATES, []) if samples.get(e)]
