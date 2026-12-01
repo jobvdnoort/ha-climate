@@ -721,3 +721,42 @@ def loop_comfort(
     """Comfort temperature of one thermostat: its own value, else the room's."""
     value = (loop_temps or {}).get(entity_id)
     return float(value) if value is not None else day_temp
+
+
+def absolute_humidity(temperature: float | None, humidity: float | None) -> float | None:
+    """Water vapour in the air in g/m³."""
+    if temperature is None or humidity is None:
+        return None
+    vapour = saturation_pressure(temperature) * min(max(humidity, 0.0), 100.0) / 100  # hPa
+    return 216.7 * vapour / (273.15 + temperature)
+
+
+def ventilation_effect(
+    indoor_temp: float | None,
+    indoor_rh: float | None,
+    outdoor_temp: float | None,
+    outdoor_rh: float | None,
+    margin: float = 5.0,
+) -> dict | None:
+    """What airing does to a room's humidity.
+
+    Outdoor air brought inside warms up to the room temperature; its relative
+    humidity then follows from its (unchanged) absolute humidity. Cold outdoor
+    air is usually dry once warmed, even when it is 90 % outside.
+    Returns the absolute humidity inside/outside, the relative humidity the
+    room would get with fully replaced air, and a verdict: "dries", "neutral"
+    or "wetter".
+    """
+    inside = absolute_humidity(indoor_temp, indoor_rh)
+    outside = absolute_humidity(outdoor_temp, outdoor_rh)
+    if inside is None or outside is None or indoor_temp is None or indoor_rh is None:
+        return None
+    saturated = absolute_humidity(indoor_temp, 100.0)
+    after = min(100.0, 100 * outside / saturated)
+    if after < indoor_rh - margin:
+        verdict = "dries"
+    elif after > indoor_rh + margin:
+        verdict = "wetter"
+    else:
+        verdict = "neutral"
+    return {"indoor_abs": inside, "outdoor_abs": outside, "after": after, "verdict": verdict}

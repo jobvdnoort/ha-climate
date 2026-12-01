@@ -54,6 +54,19 @@ async def test_comfort_set_and_shift(hass, ha_climate_enabled, hass_ws_client) -
     assert room["humidity"] == 55
     assert room["humidity_info"]["dew_point"] == pytest.approx(10.2, abs=0.2)
     assert room["humidity_info"]["status"] in ("ok", "risk", "mold")
+    assert room["humidity_info"]["ventilation"] is None  # no outdoor humidity sensor yet
+
+    # Outdoor humidity sensor: ventilation advice per room.
+    hass.states.async_set("sensor.outside_rh", "90", {"device_class": "humidity", "unit_of_measurement": "%"})
+    await client.send_json_auto_id(
+        {"type": "ha_climate/settings/save", "settings": {"outdoor_humidity_sensor": "sensor.outside_rh"}}
+    )
+    assert (await client.receive_json())["success"]
+    await client.send_json_auto_id({"type": "ha_climate/state"})
+    result = (await client.receive_json())["result"]
+    assert result["outdoor_humidity"] == 90
+    assert result["settings"]["outdoor_humidity_sensor"] == "sensor.outside_rh"
+    assert result["rooms"][0]["humidity_info"]["ventilation"]["verdict"] == "dries"
 
     # Own comfort temperature for one thermostat.
     calls.clear()

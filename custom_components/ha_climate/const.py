@@ -10,6 +10,8 @@ NAME: Final = "HA Climate"
 
 # --- Configuration keys -----------------------------------------------------
 CONF_OUTDOOR_SENSOR: Final = "outdoor_sensor"
+# Optional outdoor humidity sensor (ventilation advice per room).
+CONF_OUTDOOR_HUMIDITY: Final = "outdoor_humidity_sensor"
 CONF_GAS_SENSOR: Final = "gas_sensor"
 CONF_GAS_PRICE: Final = "gas_price"
 CONF_GAS_PRICE_ENTITY: Final = "gas_price_entity"

@@ -28,6 +28,7 @@ from .const import (
     CONF_DAY_TEMP,
     CONF_LOOP_TEMPS,
     CONF_ROOM_HUMIDITY,
+    CONF_OUTDOOR_HUMIDITY,
     TRACE_MAX_HOURS,
     CONF_FIREPLACE_CLIMATE,
     CONF_FIREPLACE_TEMP_SENSOR,
@@ -74,6 +75,7 @@ RELOAD_TIMEOUT = 30
 
 SETTING_KEYS = (
     CONF_OUTDOOR_SENSOR,
+    CONF_OUTDOOR_HUMIDITY,
     CONF_GAS_SENSOR,
     CONF_GAS_PRICE,
     CONF_GAS_FIXED_COSTS,
@@ -161,6 +163,7 @@ ROOM_SCHEMA = vol.Schema(
 SETTINGS_SCHEMA = vol.Schema(
     {
         vol.Optional(CONF_OUTDOOR_SENSOR): vol.Match(r"^sensor\.[a-z0-9_]+$"),
+        vol.Optional(CONF_OUTDOOR_HUMIDITY): _SENSOR,
         vol.Optional(CONF_GAS_SENSOR): vol.Match(r"^sensor\.[a-z0-9_]+$"),
         vol.Optional(CONF_GAS_PRICE): vol.Any(
             None, vol.All(vol.Coerce(float), vol.Range(min=0, max=10))
@@ -313,6 +316,12 @@ def _room_payload(coordinator: HaClimateCoordinator, room: dict[str, Any]) -> di
             "surface_humidity": _round(humidity["surface_humidity"], 0),
             "status": humidity["status"],
             "source": humidity["source"],
+            "ventilation": {
+                key: _round(value, 1) if isinstance(value, float) else value
+                for key, value in humidity["ventilation"].items()
+            }
+            if humidity["ventilation"]
+            else None,
         },
         "loops": measured["loops"],
         "aircos": measured["aircos"],
@@ -382,6 +391,7 @@ async def ws_state(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
             },
             "master": coordinator.master_enabled,
             "outdoor_temperature": coordinator.outdoor_temperature(),
+            "outdoor_humidity": coordinator.outdoor_humidity(),
             "energy": asdict(coordinator.data) if coordinator.data else None,
             "baseline": {
                 "m3_per_degree_day": baseline.m3_per_degree_day if baseline else None,

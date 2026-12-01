@@ -262,6 +262,7 @@ async def async_room_traces(
     rooms: dict[str, dict[str, list[str]]],
     outdoor_sensor: str | None,
     hours: int,
+    outdoor_humidity: str | None = None,
 ) -> dict[str, Any]:
     """Resampled history per room: temperature, target, heating and humidity.
 
@@ -275,10 +276,12 @@ async def async_room_traces(
     entity_ids = {e for room in rooms.values() for key in ("climates", "humidity") for e in room.get(key, [])}
     if outdoor_sensor:
         entity_ids.add(outdoor_sensor)
+    if outdoor_humidity:
+        entity_ids.add(outdoor_humidity)
     seconds = int(step.total_seconds())
     first = dt_util.utc_from_timestamp((int(start.timestamp()) // seconds + 1) * seconds)
     if not entity_ids:
-        return {"step_minutes": seconds // 60, "times": [], "outdoor": [], "rooms": {}}
+        return {"step_minutes": seconds // 60, "times": [], "outdoor": [], "outdoor_humidity": [], "rooms": {}}
     recorder = get_instance(hass)
     states: dict[str, list[State]] = await recorder.async_add_executor_job(
         partial(
@@ -339,6 +342,10 @@ async def async_room_traces(
             reduce[f"{room_id}|{kind}"] = "mean"
     if outdoor_sensor:
         columns["outdoor"] = [(s.last_updated, _float(s.state)) for s in states.get(outdoor_sensor, [])]
+    if outdoor_humidity:
+        columns["outdoor_humidity"] = [
+            (s.last_updated, _float(s.state)) for s in states.get(outdoor_humidity, [])
+        ]
     rows = await hass.async_add_executor_job(resample, columns, first, end, step, reduce)
 
     def column(key: str, digits: int) -> list[float | None]:
@@ -358,5 +365,6 @@ async def async_room_traces(
         "step_minutes": seconds // 60,
         "times": [r["ts"] for r in rows],
         "outdoor": column("outdoor", 1) if outdoor_sensor else [],
+        "outdoor_humidity": column("outdoor_humidity", 0) if outdoor_humidity else [],
         "rooms": result_rooms,
     }

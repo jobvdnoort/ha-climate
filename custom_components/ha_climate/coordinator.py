@@ -70,6 +70,7 @@ from .calculations import (
     describe_periods,
     dew_point,
     humidity_status,
+    ventilation_effect,
     loop_comfort,
     surface_humidity,
     hourly_comparison,
@@ -108,6 +109,7 @@ from .const import (
     CONF_PERIODS,
     CONF_DAY_TEMP,
     CONF_LOOP_TEMPS,
+    CONF_OUTDOOR_HUMIDITY,
     CONF_ROOM_HUMIDITY,
     DEFAULT_F_RSI,
     HUMIDITY_HIGH,
@@ -396,6 +398,12 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     def outdoor_temperature(self) -> float | None:
         """Return the current outdoor temperature."""
         state = self.hass.states.get(self.config[CONF_OUTDOOR_SENSOR])
+        return _float_or_none(state.state) if state else None
+
+    def outdoor_humidity(self) -> float | None:
+        """Return the outdoor relative humidity (when a sensor is configured)."""
+        entity_id = self.config.get(CONF_OUTDOOR_HUMIDITY)
+        state = self.hass.states.get(entity_id) if entity_id else None
         return _float_or_none(state.state) if state else None
 
     # ------------------------------------------------------------------
@@ -934,7 +942,11 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             if room_ids is None or room[CONF_ROOM_ID] in room_ids
         }
         return await async_room_traces(
-            self.hass, rooms, self.config.get(CONF_OUTDOOR_SENSOR), hours
+            self.hass,
+            rooms,
+            self.config.get(CONF_OUTDOOR_SENSOR),
+            hours,
+            self.config.get(CONF_OUTDOOR_HUMIDITY),
         )
 
     async def _async_nightly_baseline(self, _now: datetime) -> None:
@@ -1016,9 +1028,9 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         """Dew point, estimated wall surface humidity and a mould risk status."""
         humidity = measured.get("humidity")
         inside = measured.get("current_temperature")
-        wall, surface = surface_humidity(
-            inside, humidity, self.outdoor_temperature(), DEFAULT_F_RSI
-        )
+        outdoor = self.outdoor_temperature()
+        wall, surface = surface_humidity(inside, humidity, outdoor, DEFAULT_F_RSI)
+        ventilation = ventilation_effect(inside, humidity, outdoor, self.outdoor_humidity())
         return {
             "humidity": humidity,
             "dew_point": dew_point(inside, humidity),
@@ -1028,6 +1040,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 humidity, surface, HUMIDITY_LOW, HUMIDITY_HIGH, SURFACE_RH_WARNING, SURFACE_RH_MOLD
             ),
             "source": "sensor" if room.get(CONF_ROOM_HUMIDITY) else "thermostat",
+            "ventilation": ventilation,
         }
 
     @staticmethod

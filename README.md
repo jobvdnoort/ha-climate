@@ -50,6 +50,8 @@ Een wijziging wordt meteen op de thermostaten gezet. Staat een kamer op dat mome
 
 Per kamer kun je vochtsensoren koppelen (kamer bewerken); zonder sensor gebruikt HA Climate `current_humidity` van de thermostaten. Daaruit volgen het **dauwpunt** en een schatting van de vochtigheid aan de **koudste muur**: wandtemperatuur = buiten + 0,7 × (binnen − buiten) (temperatuurfactor van een gemiddelde buitenmuur of hoek). Boven 70 % aan de muur: *condensrisico*, vanaf 80 % (ISO 13788): *schimmelrisico*. Handig om te zien of een diepe nachtverlaging in een vochtige kamer verstandig is.
 
+Optioneel stel je onder *Instellingen → Meters* een **buitenluchtvochtigheid**-sensor in. HA Climate vergelijkt dan per kamer de hoeveelheid water in de lucht (g/m³) binnen en buiten en rekent uit hoe vochtig buitenlucht wordt als hij binnen opwarmt. Op de kamerpagina staat of **luchten de kamer droger maakt**, weinig uitmaakt of juist vochtiger maakt (koude buitenlucht van 90 % is opgewarmd vaak maar 35–40 %). De buitenvochtigheid staat ook in de chip *Buiten* en als stippellijn in de vochtgrafiek.
+
 ## Configuratie (volledig via de UI)
 
 Bij het toevoegen kies je:

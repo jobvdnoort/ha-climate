@@ -531,7 +531,7 @@ class HaClimatePanel extends HTMLElement {
       chip(ICONS.home, "Kamers", s.rooms.length),
       chip(ICONS.fire, "Verwarmen", heating, heating ? STATUS.heating.color : ""),
       lowered ? chip(ICONS.moon, "Verlaagd", lowered, STATUS.setback.color) : "",
-      chip(ICONS.thermo, "Buiten", fmt(s.outdoor_temperature, 1, "°C")),
+      chip(ICONS.thermo, "Buiten", `${fmt(s.outdoor_temperature, 1, "°C")}${s.outdoor_humidity !== null && s.outdoor_humidity !== undefined ? ` · ${fmt(s.outdoor_humidity, 0, "%")}` : ""}`),
       hums.length ? chip(ICONS.drop, "Vocht gem.", fmt(hums.reduce((a, b) => a + b, 0) / hums.length, 0, "%")) : "",
       risky ? chip(ICONS.alert, "Vochtrisico", risky, HUMIDITY.risk.color) : "",
       s.fireplace.configured ? chip(ICONS.fire, "Openhaard", s.fireplace.active ? "aan" : "uit", s.fireplace.active ? STATUS.fireplace.color : "") : "",
@@ -700,6 +700,7 @@ class HaClimatePanel extends HTMLElement {
                   <div class="muted small">bij ${fmt(h.wall_temperature, 1, "°C")} wandtemperatuur</div></div>
               </div>
               <p class="small"><span class="hum" style="--hum:${hs?.color}">${esc(hs?.label || "")}</span> <span class="muted">${esc(hs?.text || "")}</span></p>
+              ${this._renderVentilation(room)}
               <p class="muted small">De wandtemperatuur is geschat met een temperatuurfactor van 0,7 (gemiddelde buitenmuur of hoek). Schimmel kan groeien als de vochtigheid aan het oppervlak dagenlang boven 80 % ligt.
               Bron: ${h.source === "sensor" ? "vochtsensor" : "thermostaat"}.</p>`}
           </div>
@@ -739,6 +740,24 @@ class HaClimatePanel extends HTMLElement {
       </div>`;
   }
 
+  /* Does airing dry the room? Compares the water in the air inside and outside. */
+  _renderVentilation(room) {
+    const v = room.humidity_info?.ventilation;
+    if (!v) {
+      return this._state.outdoor_humidity === null || this._state.outdoor_humidity === undefined
+        ? '<p class="muted small">Tip: stel onder Instellingen → Meters een buitenluchtvochtigheid-sensor in; dan zie je hier of luchten deze kamer droger maakt.</p>'
+        : "";
+    }
+    const V = {
+      dries: { color: "#43a047", title: "Luchten maakt de kamer droger", text: `Buitenlucht wordt binnen ongeveer ${fmt(v.after, 0)} % als hij opwarmt tot ${fmt(room.current_temperature, 1, "°C")}. Kort en krachtig luchten (5–10 min, ramen tegen elkaar open) haalt vocht weg zonder de muren af te koelen.` },
+      neutral: { color: "#9e9e9e", title: "Luchten verandert weinig aan het vocht", text: `Opgewarmde buitenlucht wordt ongeveer ${fmt(v.after, 0)} %, bijna gelijk aan nu. Luchten voor frisse lucht kan, maar droogt de kamer nauwelijks.` },
+      wetter: { color: "#29b6f6", title: "Luchten maakt de kamer vochtiger", text: `Buitenlucht bevat meer water dan binnen (opgewarmd ongeveer ${fmt(v.after, 0)} %). Luchten kun je nu beter kort houden; ontvochtigen werkt beter.` },
+    }[v.verdict];
+    return `<div class="list-row"><div class="lr-icon" style="background:color-mix(in srgb, ${V.color} 18%, transparent)"><svg viewBox="0 0 24 24" style="fill:${V.color}"><path d="${ICONS.wind}"/></svg></div>
+      <div class="lr-main"><div><b>${V.title}</b></div><div class="muted small">${V.text}</div>
+      <div class="muted small">Water in de lucht: binnen ${fmt(v.indoor_abs, 1)} g/m³ · buiten ${fmt(v.outdoor_abs, 1)} g/m³ (${fmt(this._state.outdoor_humidity, 0, "%")} bij ${fmt(this._state.outdoor_temperature, 1, "°C")})</div></div></div>`;
+  }
+
   _renderRoomHistory() {
     const el = this.shadowRoot.getElementById("room-history");
     if (!el || !this._detailTrace) return;
@@ -759,8 +778,15 @@ class HaClimatePanel extends HTMLElement {
       },
     ];
     if (r.humidity && r.humidity.length) {
-      panels.push({ title: "Vochtigheid (%)", height: 80, digits: 0, band: [40, 60], min: 20, max: 80,
-        lines: [{ name: "Vocht", values: r.humidity, color: "#29b6f6", width: 1.6 }] });
+      const humVals = [...r.humidity, ...(t.outdoor_humidity || [])].filter((v) => v !== null && v !== undefined);
+      const humMax = Math.max(80, Math.ceil(Math.max(0, ...humVals) / 20) * 20);
+      const humMin = Math.min(20, Math.floor(Math.min(100, ...humVals) / 20) * 20);
+      panels.push({ title: "Vochtigheid (%)", height: 80, digits: 0, band: [40, 60], min: humMin, max: humMax,
+        lines: [
+          { name: "Vocht", values: r.humidity, color: "#29b6f6", width: 1.6 },
+          ...(t.outdoor_humidity && t.outdoor_humidity.some((v) => v !== null)
+            ? [{ name: "Vocht buiten", values: t.outdoor_humidity, color: "#90a4ae", width: 1.2, dashed: true }] : []),
+        ] });
     }
     if (t.outdoor && t.outdoor.some((v) => v !== null)) {
       panels.push({ title: "Buiten (°C)", height: 70, digits: 1, lines: [{ name: "Buiten", values: t.outdoor, color: "#90a4ae", width: 1.6 }] });
@@ -1677,7 +1703,10 @@ class HaClimatePanel extends HTMLElement {
           <div class="form-grid">
             <label class="field"><span>Buitentemperatuur</span><select name="outdoor_sensor" ${dis}>${this._options(temps, st.outdoor_sensor)}</select></label>
             <label class="field"><span>Gasmeter (m³)</span><select name="gas_sensor" ${dis}>${this._options(gas, st.gas_sensor)}</select></label>
+            <label class="field"><span>Buitenluchtvochtigheid (optioneel)</span><select name="outdoor_humidity_sensor" ${dis}>${this._options(
+              this._entities((x) => x.entity_id.startsWith("sensor.") && x.attributes.device_class === "humidity"), st.outdoor_humidity_sensor, true)}</select></label>
           </div>
+          <p class="muted small">Met de buitenluchtvochtigheid laat HA Climate per kamer zien of luchten de kamer droger maakt.</p>
         </section>
         <section class="card">
           <h3>2 · Gasprijs</h3>
@@ -2329,6 +2358,7 @@ class HaClimatePanel extends HTMLElement {
     const get = (n) => form.querySelector(`[name="${n}"]`).value;
     const settings = {
       outdoor_sensor: get("outdoor_sensor"),
+      outdoor_humidity_sensor: get("outdoor_humidity_sensor") || null,
       gas_sensor: get("gas_sensor"),
       heating_limit: numOrNull(get("heating_limit")),
       baseline_days: numOrNull(get("baseline_days")),
@@ -2385,6 +2415,7 @@ const ICONS = {
   radiator: "M7.95,3L6.53,5.19L7.95,7.4H7.94L5.95,10.5L4.22,9.6L5.64,7.39L4.22,5.19L6.22,2.09L7.95,3M13.95,2.89L12.53,5.1L13.95,7.3L13.94,7.31L11.95,10.4L10.22,9.5L11.64,7.3L10.22,5.1L12.22,2L13.95,2.89M20,2.89L18.56,5.1L20,7.3V7.31L18,10.4L16.25,9.5L17.67,7.3L16.25,5.1L18.25,2L20,2.89M2,22V14A2,2 0 0,1 4,12H20A2,2 0 0,1 22,14V22H20V20H4V22H2M6,14A1,1 0 0,0 5,15V17A1,1 0 0,0 6,18A1,1 0 0,0 7,17V15A1,1 0 0,0 6,14M10,14A1,1 0 0,0 9,15V17A1,1 0 0,0 10,18A1,1 0 0,0 11,17V15A1,1 0 0,0 10,14M14,14A1,1 0 0,0 13,15V17A1,1 0 0,0 14,18A1,1 0 0,0 15,17V15A1,1 0 0,0 14,14M18,14A1,1 0 0,0 17,15V17A1,1 0 0,0 18,18A1,1 0 0,0 19,17V15A1,1 0 0,0 18,14Z",
   brain: "M21.33,12.91C21.42,14.46 20.71,15.95 19.44,16.86L20.21,18.35C20.44,18.8 20.47,19.33 20.27,19.8C20.08,20.27 19.69,20.64 19.21,20.8L18.42,21.05C18.25,21.11 18.06,21.14 17.88,21.14C17.37,21.14 16.89,20.91 16.56,20.5L14.44,18C13.55,17.85 12.71,17.47 12,16.9C11.5,17.05 11,17.13 10.5,17.13C9.62,17.13 8.74,16.86 8,16.34C7.47,16.5 6.93,16.57 6.38,16.56C5.59,16.57 4.81,16.41 4.08,16.11C2.65,15.47 1.7,14.07 1.65,12.5C1.57,11.78 1.69,11.05 2,10.39C1.71,9.64 1.68,8.82 1.93,8.06C2.3,7.11 3,6.32 3.87,5.82C4.45,4.13 6.08,3 7.87,3.12C9.47,1.62 11.92,1.46 13.7,2.75C14.12,2.64 14.56,2.58 15,2.58C16.36,2.55 17.65,3.15 18.5,4.22C20.54,4.75 22,6.57 22.08,8.69C22.13,9.8 21.83,10.89 21.22,11.82C21.29,12.18 21.33,12.54 21.33,12.91Z",
   valve: "M22,11H16.83L18.24,9.59L16.83,8.17L13,12L16.83,15.83L18.24,14.41L16.83,13H22V11M2,11H7.17L5.76,9.59L7.17,8.17L11,12L7.17,15.83L5.76,14.41L7.17,13H2V11Z",
+  wind: "M4,10A1,1 0 0,1 3,9A1,1 0 0,1 4,8H12A2,2 0 0,0 14,6A2,2 0 0,0 12,4C11.45,4 10.95,4.22 10.59,4.59C10.2,5 9.56,5 9.17,4.59C8.78,4.2 8.78,3.56 9.17,3.17C9.9,2.45 10.9,2 12,2A4,4 0 0,1 16,6A4,4 0 0,1 12,10H4M19,12A1,1 0 0,0 20,11A1,1 0 0,0 19,10C18.72,10 18.47,10.11 18.29,10.29C17.9,10.68 17.27,10.68 16.88,10.29C16.5,9.9 16.5,9.27 16.88,8.88C17.42,8.34 18.17,8 19,8A3,3 0 0,1 22,11A3,3 0 0,1 19,14H5A1,1 0 0,1 4,13A1,1 0 0,1 5,12H19M18,18H4A1,1 0 0,1 3,17A1,1 0 0,1 4,16H18A3,3 0 0,1 21,19A3,3 0 0,1 18,22C17.17,22 16.42,21.66 15.88,21.12C15.5,20.73 15.5,20.1 15.88,19.71C16.27,19.32 16.9,19.32 17.29,19.71C17.47,19.89 17.72,20 18,20A1,1 0 0,0 19,19A1,1 0 0,0 18,18Z",
   power: "M16.56,5.44L15.11,6.89C16.84,7.94 18,9.83 18,12A6,6 0 0,1 12,18A6,6 0 0,1 6,12C6,9.83 7.16,7.94 8.88,6.88L7.44,5.44C5.36,6.88 4,9.28 4,12A8,8 0 0,0 12,20A8,8 0 0,0 20,12C20,9.28 18.64,6.88 16.56,5.44M13,3H11V13H13",
 };
 

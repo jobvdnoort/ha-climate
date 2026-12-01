@@ -64,3 +64,23 @@ def test_loop_comfort():
     assert loop_comfort("climate.a", 20.0, {"climate.a": 18.0}) == 18.0
     assert loop_comfort("climate.b", 20.0, {"climate.a": 18.0}) == 20.0
     assert loop_comfort("climate.b", None, None) is None
+
+
+def test_absolute_humidity():
+    assert calc.absolute_humidity(20.0, 50.0) == pytest.approx(8.6, abs=0.1)
+    assert calc.absolute_humidity(0.0, 100.0) == pytest.approx(4.85, abs=0.1)
+    assert calc.absolute_humidity(None, 50.0) is None
+
+
+def test_ventilation_cold_wet_air_still_dries():
+    # 90 % at 5 °C outside is only ~37 % once warmed to 20 °C.
+    v = calc.ventilation_effect(20.0, 60.0, 5.0, 90.0)
+    assert v["verdict"] == "dries"
+    assert v["after"] == pytest.approx(37, abs=2)
+
+
+def test_ventilation_warm_humid_air_makes_it_wetter():
+    v = calc.ventilation_effect(20.0, 50.0, 24.0, 80.0)
+    assert v["verdict"] == "wetter"
+    assert calc.ventilation_effect(20.0, 50.0, 20.0, 52.0)["verdict"] == "neutral"
+    assert calc.ventilation_effect(20.0, None, 5.0, 90.0) is None
