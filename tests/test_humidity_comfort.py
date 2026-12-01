@@ -84,3 +84,16 @@ def test_ventilation_warm_humid_air_makes_it_wetter():
     assert v["verdict"] == "wetter"
     assert calc.ventilation_effect(20.0, 50.0, 20.0, 52.0)["verdict"] == "neutral"
     assert calc.ventilation_effect(20.0, None, 5.0, 90.0) is None
+
+
+def test_versions_match():
+    """manifest.json, const.VERSION and the panel must name the same version."""
+    import json
+    import re
+
+    from .conftest import PACKAGE
+
+    manifest = json.loads((PACKAGE / "manifest.json").read_text())["version"]
+    const = re.search(r'^VERSION: Final = "([^"]+)"', (PACKAGE / "const.py").read_text(), re.M)[1]
+    panel = re.search(r'const PANEL_VERSION = "([^"]+)"', (PACKAGE / "frontend" / "ha-climate-panel.js").read_text())[1]
+    assert manifest == const == panel
