@@ -39,6 +39,7 @@ from .const import (
     CONF_AWAY_OFFSET,
     CONF_OCCUPANCY_TIMEOUT,
     CONF_ROOM_OCCUPANCY,
+    CONF_PARTIAL_OFFSET,
     CONF_VACATION_TEMP,
     DEFAULT_AWAY_DELAY,
     DEFAULT_AWAY_OFFSET,
@@ -132,6 +133,7 @@ ROOM_KEYS = (
     CONF_ROOM_OCCUPANCY,
     CONF_OCCUPANCY_TIMEOUT,
     CONF_AIRCO_BOOST,
+    CONF_PARTIAL_OFFSET,
 )
 
 
@@ -174,6 +176,7 @@ ROOM_SCHEMA = vol.Schema(
         vol.Optional(CONF_LOOP_TEMPS): _LOOP_TEMPS,
         vol.Optional(CONF_ROOM_HUMIDITY): [vol.Match(r"^sensor\.[a-z0-9_]+$")],
         vol.Optional(CONF_AIRCO_MODE): vol.In(AIRCO_MODES),
+        vol.Optional(CONF_PARTIAL_OFFSET): vol.All(vol.Coerce(float), vol.Range(min=-5, max=0)),
         vol.Optional(CONF_ROOM_OCCUPANCY): [vol.Match(r"^(binary_sensor|input_boolean)\.[a-z0-9_]+$")],
         vol.Optional(CONF_OCCUPANCY_TIMEOUT): vol.All(vol.Coerce(int), vol.Range(min=1, max=720)),
         vol.Optional(CONF_AIRCO_BOOST): vol.All(vol.Coerce(float), vol.Range(min=0.25, max=24)),

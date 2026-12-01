@@ -19,6 +19,7 @@ const STATUS = {
   preheating: { label: "Voorverwarmen", color: "#ffa726" },
   setback: { label: "Verlaagd", color: "#5c6bc0" },
   away: { label: "Afwezig", color: "#7e57c2" },
+  partial: { label: "Deels thuis", color: "#9575cd" },
   vacation: { label: "Vakantie", color: "#26a69a" },
   cooling: { label: "Koelen", color: "#29b6f6" },
   fireplace: { label: "Openhaard actief", color: "#e53935" },
@@ -507,6 +508,7 @@ class HaClimatePanel extends HTMLElement {
     const ac = room.airco_control;
     if (ac?.until) return { icon: ICONS.snow, text: `Airco aan tot ${timeOf(ac.until)}` };
     if (room.status === "away" || room.status === "vacation") return { icon: ICONS.walk, text: room.status === "away" ? "Verlaagd: iedereen weg" : "Vakantiestand" };
+    if (room.status === "partial") return { icon: ICONS.home, text: `Deels thuis: ${fmt(room.config.partial_offset, 1)} °C` };
     if (ac && ac.mode === "presence") return { icon: ICONS.walk, text: ac.occupied ? "Iemand aanwezig" : ac.occupied === false ? "Niemand aanwezig" : "Aan met “Ik ben er”" };
     if (room.airco_active) return { icon: ICONS.snow, text: "Airco actief" };
     if (s.optimum_start && room.preheat.next_heating_start) return { icon: ICONS.clock, text: `Optimum start ${timeOf(room.preheat.next_heating_start)}` };
@@ -581,6 +583,7 @@ class HaClimatePanel extends HTMLElement {
     const PM = {
       home: { label: "Thuis", color: "#43a047", icon: ICONS.home },
       away: { label: "Afwezig", color: STATUS.away.color, icon: ICONS.walk },
+      partial: { label: "Deels thuis", color: STATUS.partial.color, icon: ICONS.home },
       vacation: { label: "Vakantie", color: STATUS.vacation.color, icon: ICONS.plane },
     };
     const cur = PM[p.mode] || PM.home;
@@ -590,11 +593,12 @@ class HaClimatePanel extends HTMLElement {
       if (p.mode === "vacation") detail += " · opwarmen begint op tijd vóór je terugkomt";
     } else if (p.source === "auto") {
       const away = people.filter((x) => !x.home).length;
-      detail = p.mode === "away"
-        ? `Iedereen weg sinds ${timeOf(p.since)}`
-        : p.away_at
-          ? `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`
-          : `${people.length - away} van ${people.length} thuis`;
+      const lowered = this._state.rooms.filter((r) => (r.config.partial_offset || 0) < 0).length;
+      if (p.mode === "away") detail = `Iedereen weg sinds ${timeOf(p.since)}`;
+      else if (p.pending === "away") detail = `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`;
+      else if (p.mode === "partial") detail = `${people.length - away} van ${people.length} thuis · ${lowered ? `${lowered} kamer${lowered === 1 ? "" : "s"} iets kouder` : "stel per kamer in wat kouder mag (Schema's)"}`;
+      else if (p.pending === "partial") detail = `${people.length - away} van ${people.length} thuis · deels thuis vanaf ${timeOf(p.away_at)}`;
+      else detail = `${people.length - away} van ${people.length} thuis`;
     } else {
       detail = "Stel personen in onder Instellingen om automatisch te verlagen als iedereen weg is";
     }
@@ -769,6 +773,9 @@ class HaClimatePanel extends HTMLElement {
             <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.clock}"/></svg></div>
               <div class="lr-main"><div>Optimum start</div><div class="muted small">${sch.optimum_start ? `${room.preheat.method === "model" ? "geleerd model" : "veilige fallback"}${room.preheat.lead_minutes !== null ? `, ${minutesText(room.preheat.lead_minutes)} opwarmen` : ""}` : "uit"}</div></div>
               <b>${sch.optimum_start && room.preheat.next_heating_start ? timeOf(room.preheat.next_heating_start) : "–"}</b></div>
+            <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.walk}"/></svg></div>
+              <div class="lr-main"><div>Niet iedereen thuis</div><div class="muted small">${(room.config.partial_offset || 0) < 0 ? "iets kouder zolang niet iedereen thuis is" : "blijft op comfort"} · iedereen weg: ${fmt(this._state.settings.away_offset, 1)} °C</div></div>
+              <b>${(room.config.partial_offset || 0) < 0 ? `${fmt(room.config.partial_offset, 1)} °C` : "–"}</b></div>
             <div class="list-row"><div class="lr-icon"><svg viewBox="0 0 24 24"><path d="${ICONS.power}"/></svg></div>
               <div class="lr-main"><div>Verlaging voor deze kamer</div><div class="muted small">${this._state.master ? "" : "staat uit voor alle thermostaten · "}HA Climate verlaagt deze kamer volgens het schema</div></div>
               <label class="switch"><input type="checkbox" data-action="room-enable" data-room="${room.id}" ${room.enabled ? "checked" : ""} ${admin ? "" : "disabled"}><span class="slider"></span></label></div>
@@ -1684,6 +1691,9 @@ class HaClimatePanel extends HTMLElement {
             <label class="field ${absolute ? "hidden" : ""}" data-show="offset"><span>Verlaging (°C)</span>
               <input name="night_offset" type="number" step="0.5" min="-10" max="0" value="${global ? sch.night_offset : c.night_offset ?? sch.night_offset}" ${dis}></label>
           </div>
+          <label class="field partial-field"><span>Als niet iedereen thuis is (°C)</span>
+            <input name="partial_offset" type="number" step="0.5" min="-5" max="0" value="${c.partial_offset ?? 0}" ${dis}>
+            <small>0 = blijft op comfort. Bijv. −1 voor de woonkamer als alleen jij thuis bent en boven werkt.</small></label>
           <div class="sched-section ${blocks ? "" : "hidden"}" data-sched="blocks">
             <p class="muted small">Alleen binnen deze blokken staat de kamer op dagtemperatuur; daarbuiten verlaagd zoals hierboven.
               Met optimum start begint het opwarmen vóór elk blok precies op tijd.</p>
@@ -1850,7 +1860,8 @@ class HaClimatePanel extends HTMLElement {
         <section class="card">
           <h3>Afwezig &amp; vakantie</h3>
           <p class="muted small">Kies de personen (of trackers) van het huishouden. Zijn ze allemaal langer dan de wachttijd weg, dan gaat de verwarming lager;
-            komt er iemand thuis, dan meteen terug naar comfort. Een tracker zonder status telt als thuis. Zonder personen kun je
+            komt er iemand thuis, dan meteen terug naar comfort. Is maar een deel weg (ook na de wachttijd), dan is het <i>deels thuis</i>:
+            kamers waar je bij <i>Schema's</i> "Als niet iedereen thuis is" invult worden dan iets kouder. Een tracker zonder status telt als thuis. Zonder personen kun je
             <i>Afwezig</i> en <i>Vakantie</i> met de hand kiezen op het tabblad Kamers.</p>
           <div class="checklist short" id="away-list">${this._entities((x) => /^(person|device_tracker)\./.test(x.entity_id))
             .map((c) => `<label class="check"><input type="checkbox" name="away_entity" value="${esc(c.id)}" ${(st.away_entities || []).includes(c.id) ? "checked" : ""} ${dis}>
@@ -2506,6 +2517,7 @@ class HaClimatePanel extends HTMLElement {
       comfort_time: get("comfort_time").value,
       optimum_start: get("optimum_start").checked,
       use_global_night: global,
+      partial_offset: numOrNull(get("partial_offset").value) ?? 0,
     };
     if (absolute && room.night_temp === null) {
       this._toast("Vul een nachttemperatuur in", true);
@@ -3312,6 +3324,7 @@ const STYLE = `
   .pr-icon svg { width: 22px; height: 22px; fill: var(--pc); }
   .pr-main { flex: 1; min-width: 200px; }
   .pr-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+  .partial-field small { font-size: 11px; }
   .vac-form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .vac-form input { width: auto; padding: 6px 8px; }
   .airco-ctl { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }

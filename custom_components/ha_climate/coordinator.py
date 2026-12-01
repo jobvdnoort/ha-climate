@@ -118,6 +118,7 @@ from .const import (
     CONF_AWAY_ENTITIES,
     CONF_AWAY_OFFSET,
     CONF_OCCUPANCY_TIMEOUT,
+    CONF_PARTIAL_OFFSET,
     CONF_ROOM_OCCUPANCY,
     CONF_VACATION_TEMP,
     DEFAULT_AIRCO_BOOST,
@@ -266,6 +267,8 @@ class RoomSchedule:
     periods: tuple[tuple[time, time], ...] = ()
     # Own comfort temperature per thermostat (overrides day_temp for that loop).
     loop_temps: dict[str, float] = field(default_factory=dict)
+    # °C lower while not everybody is home (0 = stays on comfort).
+    partial_offset: float = 0.0
 
     def comfort_for(self, entity_id: str) -> float | None:
         """Comfort temperature of one loop: its own, else the room's day temperature."""
@@ -322,7 +325,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         self._recalculate_lock = asyncio.Lock()
         self._unsub: list[CALLBACK_TYPE] = []
         self._setback_lock = asyncio.Lock()
-        self._away_since: datetime | None = None
+        self._left_at: dict[str, datetime] = {}
         # Last moment each occupancy sensor was seen "on" (since this start).
         self._occupied_at: dict[str, datetime] = {}
         self.baseline: BaselineResult | None = None
@@ -414,6 +417,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 for entity_id, value in (room.get(CONF_LOOP_TEMPS) or {}).items()
                 if value is not None and entity_id in room.get(CONF_ROOM_CLIMATES, [])
             },
+            partial_offset=float(room.get(CONF_PARTIAL_OFFSET) or 0.0),
         )
 
     # Backwards compatible name used by entities.
@@ -1320,6 +1324,8 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         elif "away" in mode:
             offset = float(self.config.get(CONF_AWAY_OFFSET, DEFAULT_AWAY_OFFSET))
             targets.append(setback_target(original, offset, min_temp, step))
+        elif "partial" in mode and schedule.partial_offset < 0:
+            targets.append(setback_target(original, schedule.partial_offset, min_temp, step))
         return min(targets) if targets else original
 
     async def _async_reapply_room(
@@ -1586,7 +1592,11 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         state = self._stored["room_state"].get(room_id, {})
         if state.get("active"):
             mode = state.get("mode", "night")
-            return "vacation" if "vacation" in mode else "away" if "away" in mode else "setback"
+            if "vacation" in mode:
+                return "vacation"
+            if "away" in mode:
+                return "away"
+            return "partial" if mode == "partial" else "setback"
         restored_at = dt_util.parse_datetime(state.get("restored_at") or "")
         schedule = self.schedule(room)
         if schedule.optimum_start and restored_at is not None:
@@ -1630,18 +1640,33 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         people = self._people()
         result = {"mode": "home", "source": "auto" if people else "none", "until": None,
                   "since": None, "away_at": None, "people": people}
-        if not people or any(p["home"] for p in people):
-            self._away_since = None
+        # When each person left, kept while they move between zones (work → shop).
+        for p in people:
+            if p["home"]:
+                self._left_at.pop(p["entity_id"], None)
+            else:
+                self._left_at.setdefault(
+                    p["entity_id"], dt_util.parse_datetime(p["since"] or "") or now
+                )
+        away = [p for p in people if not p["home"]]
+        if not away:
             return result
-        if self._away_since is None:
-            changed = [dt_util.parse_datetime(p["since"]) for p in people if p["since"]]
-            self._away_since = max([c for c in changed if c] or [now])
         delay = timedelta(minutes=float(self.config.get(CONF_AWAY_DELAY, DEFAULT_AWAY_DELAY)))
-        result["since"] = self._away_since.isoformat()
-        if now - self._away_since >= delay:
-            result["mode"] = "away"
+        # The delay counts from the last person who left.
+        since = max(self._left_at[p["entity_id"]] for p in away)
+        result["since"] = since.isoformat()
+        everybody = len(away) == len(people)
+        if now - since >= delay:
+            result["mode"] = "away" if everybody else "partial"
         else:
-            result["away_at"] = (self._away_since + delay).isoformat()
+            result["away_at"] = (since + delay).isoformat()
+            result["pending"] = "away" if everybody else "partial"
+            if not everybody:
+                return result
+            # Everybody gone but not long enough: the house may already be partly away.
+            earlier = [self._left_at[p["entity_id"]] for p in away]
+            if len(people) > 1 and now - min(earlier) >= delay:
+                result["mode"] = "partial"
         return result
 
     def _people(self) -> list[dict[str, Any]]:
@@ -1685,6 +1710,8 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         mode = presence["mode"]
         if mode == "away":
             return "away"
+        if mode == "partial":
+            return "partial" if self.schedule(room).partial_offset < 0 else None
         if mode != "vacation":
             return None
         until = dt_util.parse_datetime(presence.get("until") or "")

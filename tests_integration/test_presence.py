@@ -12,7 +12,8 @@ from homeassistant.util import dt as dt_util
 DOMAIN = "ha_climate"
 
 ROOMS = [
-    {"id": "r1", "name": "Woonkamer", "climates": ["climate.loop1"], "use_global_night": True},
+    {"id": "r1", "name": "Woonkamer", "climates": ["climate.loop1"], "use_global_night": True,
+     "partial_offset": -1.0},
     {"id": "r2", "name": "Zolder", "climates": [], "aircos": ["climate.zolder"],
      "airco_mode": "presence", "occupancy_sensors": ["binary_sensor.zolder_motion"],
      "occupancy_timeout": 30, "airco_boost": 2, "day_temp": 20.0},
@@ -57,12 +58,30 @@ async def test_away_after_delay_and_vacation(hass, ha_climate_enabled, hass_ws_c
     assert (await client.receive_json())["success"]
     now = dt_util.now()
 
-    # One person leaves: still home.
+    # One person leaves: still home, "partly home" after the delay.
     hass.states.async_set("person.a", "not_home")
     assert coordinator.presence(now)["mode"] == "home"
-    # Both gone, but only for a short walk: not yet away.
+    assert coordinator.presence(now)["pending"] == "partial"
+    temps.clear()
+    await coordinator._async_tick(now + timedelta(minutes=61))  # noqa: SLF001
+    assert coordinator.presence(now + timedelta(minutes=61))["mode"] == "partial"
+    # The living room may be 1 °C cooler while not everybody is home.
+    assert {c.data["entity_id"]: c.data["temperature"] for c in temps} == {"climate.loop1": 20.0}
+    assert coordinator.room_status(coordinator.room("r1")) == "partial"
+    # The other one goes for a run: during the first hour the house stays "partly home".
+    coordinator._left_at["person.a"] = dt_util.now() - timedelta(hours=2)  # noqa: SLF001
     hass.states.async_set("person.b", "not_home")
-    coordinator._away_since = None  # noqa: SLF001
+    presence = coordinator.presence(dt_util.now() + timedelta(minutes=30))
+    assert presence["mode"] == "partial" and presence["pending"] == "away"
+    assert coordinator.presence(dt_util.now() + timedelta(minutes=61))["mode"] == "away"
+    # Partner back: everyone home again, comfort.
+    hass.states.async_set("person.a", "home")
+    hass.states.async_set("climate.loop1", "heat", {"temperature": 20.0, "current_temperature": 20.5, "hvac_action": "idle", "min_temp": 5})
+    temps.clear()
+    await coordinator._async_tick(dt_util.now())  # noqa: SLF001
+    hass.states.async_set("climate.loop1", "heat", {"temperature": 21.0, "current_temperature": 20.5, "hvac_action": "idle", "min_temp": 5})
+    hass.states.async_set("person.a", "not_home")
+    coordinator._left_at.clear()  # noqa: SLF001
     presence = coordinator.presence(dt_util.now() + timedelta(minutes=30))
     assert presence["mode"] == "home" and presence["away_at"] is not None
     # After the delay: away, the loop goes down by the away offset (21 − 3).
@@ -70,15 +89,16 @@ async def test_away_after_delay_and_vacation(hass, ha_climate_enabled, hass_ws_c
     await coordinator._async_tick(dt_util.now() + timedelta(minutes=61))  # noqa: SLF001
     assert {c.data["entity_id"]: c.data["temperature"] for c in temps} == {"climate.loop1": 18.0}
     assert coordinator.room_status(coordinator.room("r1")) == "away"
-    # An unavailable tracker counts as home: restored right away.
+    # An unavailable tracker counts as home: from away straight to "partly home"
+    # (person.a is still away), so the living room is only 1 °C lower.
     hass.states.async_set("climate.loop1", "heat", {"temperature": 18.0, "current_temperature": 20.0, "hvac_action": "idle", "min_temp": 5})
     hass.states.async_set("person.b", "unavailable")
     temps.clear()
     await coordinator._async_tick(dt_util.now() + timedelta(minutes=62))  # noqa: SLF001
-    assert {c.data["entity_id"]: c.data["temperature"] for c in temps} == {"climate.loop1": 21.0}
+    assert {c.data["entity_id"]: c.data["temperature"] for c in temps} == {"climate.loop1": 20.0}
 
-    # Vacation by hand: 15 °C.
-    hass.states.async_set("climate.loop1", "heat", {"temperature": 21.0, "current_temperature": 20.5, "hvac_action": "idle", "min_temp": 5})
+    # Vacation by hand: 15 °C (from the "partly home" 20 °C).
+    hass.states.async_set("climate.loop1", "heat", {"temperature": 20.0, "current_temperature": 20.5, "hvac_action": "idle", "min_temp": 5})
     temps.clear()
     until = (dt_util.now() + timedelta(days=7)).isoformat()
     await client.send_json_auto_id({"type": "ha_climate/presence/set", "mode": "vacation", "until": until})
