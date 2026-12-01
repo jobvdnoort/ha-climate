@@ -6,6 +6,9 @@
  * variables, so light and dark themes work automatically.
  */
 
+// Keep equal to manifest.json and const.VERSION.
+const PANEL_VERSION = "2.11.2";
+
 const TABS = [
   { id: "rooms", label: "Kamers", icon: "M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z" },
   { id: "analytics", label: "Analyses", icon: "M22,21H2V3H4V19H6V10H10V19H12V6H16V19H18V14H22V21Z" },
@@ -405,6 +408,10 @@ class HaClimatePanel extends HTMLElement {
             <svg viewBox="0 0 24 24"><path d="${t.icon}"/></svg><span>${t.label}</span></button>`
         ).join("")}
       </nav>
+      ${this._state && this._state.version !== PANEL_VERSION ? `<div class="restart-banner">
+        <b>Herstart Home Assistant.</b> Het paneel is versie ${PANEL_VERSION}, maar Home Assistant draait nog
+        ${this._state.version ? `versie ${esc(this._state.version)}` : "een oudere versie"} van HA Climate.
+        Na een update via HACS is een volledige herstart nodig (Instellingen → Systeem → Herstarten); tot die tijd werken nieuwe functies niet.</div>` : ""}
       <main class="content">${this._renderContent()}</main>
       ${this._dialog ? this._renderDialog() : ""}
     `;
@@ -3326,6 +3333,9 @@ const STYLE = `
   table.room-table .hum { margin: 0; }
   .spark-cell { width: 120px; }
   button.link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; font-weight: 500; cursor: pointer; text-align: left; }
+  .restart-banner { margin: 16px auto 0; max-width: 1368px; padding: 12px 16px; border-radius: var(--radius); line-height: 1.5;
+    background: color-mix(in srgb, var(--warning-color, #ffa600) 18%, var(--card)); border: 1px solid var(--warning-color, #ffa600); }
+  @media (max-width: 600px) { .restart-banner { margin: 8px 8px 0; } }
   /* ----- presence ----- */
   .card.presence { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 12px;
     box-shadow: inset 4px 0 0 var(--pc); }

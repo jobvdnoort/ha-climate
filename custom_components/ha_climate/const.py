@@ -7,6 +7,10 @@ from typing import Final
 
 DOMAIN: Final = "ha_climate"
 NAME: Final = "HA Climate"
+# Version of the code that is running (kept equal to manifest.json and the
+# panel). Loaded once at start, so the panel can tell when Home Assistant still
+# runs an older version after an update and needs a restart.
+VERSION: Final = "2.11.2"
 
 # --- Configuration keys -----------------------------------------------------
 CONF_OUTDOOR_SENSOR: Final = "outdoor_sensor"

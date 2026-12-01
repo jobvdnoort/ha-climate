@@ -30,6 +30,7 @@ from .const import (
     CONF_ROOM_HUMIDITY,
     CONF_OUTDOOR_HUMIDITY,
     TRACE_MAX_HOURS,
+    VERSION,
     AIRCO_MODES,
     CONF_AIRCO_BOOST,
     CONF_AIRCO_MODE,
@@ -428,6 +429,7 @@ async def ws_state(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
         msg["id"],
         {
             "entry_id": entry.entry_id,
+            "version": VERSION,
             "is_admin": connection.user.is_admin,
             "settings": settings,
             "defaults": {
