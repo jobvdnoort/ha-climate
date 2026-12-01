@@ -453,6 +453,7 @@ def build_advice(rooms: list[RoomInput], house: HouseInput) -> dict[str, Any]:
                 "dag warmteverlies. Een vuistregel is 3–4 % gas per halve graad; deze schatting "
                 "gebruikt het verschil tussen binnen en buiten van de laatste dagen.",
                 confidence=_confidence(rooms, calibrated),
+                action={"kind": "comfort_shift", "label": "Alles 0,5 °C lager", "delta": -0.5},
             ),
             whole_day * gas,
         )
@@ -479,6 +480,12 @@ def build_advice(rooms: list[RoomInput], house: HouseInput) -> dict[str, Any]:
                     f"{_fmt(lower)} °C lager levert naar schatting het bedrag hiernaast op.",
                     room_id=r.room_id,
                     confidence=_confidence([r], calibrated),
+                    action={
+                        "kind": "comfort_shift",
+                        "label": f"{r.name} {_fmt(lower)} °C lager",
+                        "delta": -lower,
+                        "room_ids": [r.room_id],
+                    },
                 ),
                 per_day,
             )

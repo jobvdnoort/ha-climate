@@ -36,6 +36,12 @@ CONF_ROOM_VALVES: Final = "valves"
 CONF_ROOM_USE_GLOBAL: Final = "use_global_night"
 CONF_ROOM_SELECT: Final = "room"
 CONF_DAY_TEMP: Final = "day_temp"
+# Optional comfort (day) temperature per thermostat: {"climate.x": 20.5}.
+# Overrides the room's day temperature for that loop.
+CONF_LOOP_TEMPS: Final = "loop_temps"
+# Optional humidity sensors of a room; without them the humidity attribute of
+# the thermostats (current_humidity) is used when available.
+CONF_ROOM_HUMIDITY: Final = "humidity_sensors"
 CONF_NIGHT_TEMP: Final = "night_temp"
 CONF_COMFORT_TIME: Final = "comfort_time"
 CONF_OPTIMUM_START: Final = "optimum_start"
@@ -131,5 +137,17 @@ PANEL_TITLE: Final = "HA Climate"
 # --- Services ---------------------------------------------------------------
 SERVICE_RECALCULATE_BASELINE: Final = "recalculate_baseline"
 ATTR_CONFIG_ENTRY_ID: Final = "config_entry_id"
+
+# Humidity: comfortable band and the surface humidity at which mould can grow
+# (ISO 13788: 80 % at the coldest surface for several days).
+HUMIDITY_LOW: Final = 40.0
+HUMIDITY_HIGH: Final = 60.0
+SURFACE_RH_WARNING: Final = 70.0
+SURFACE_RH_MOLD: Final = 80.0
+# Temperature factor of a typical outside wall / corner (0.65 = Dutch minimum
+# for new buildings, older houses are often lower near thermal bridges).
+DEFAULT_F_RSI: Final = 0.7
+# Room traces for the panel (sparklines and room detail chart).
+TRACE_MAX_HOURS: Final = 168
 
 HEATING_ACTIONS: Final = frozenset({"heating", "preheating"})

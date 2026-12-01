@@ -8,7 +8,7 @@ detection.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 import logging
 from typing import Any
@@ -68,6 +68,10 @@ from .calculations import (
     daily_fixed_costs,
     describe_night,
     describe_periods,
+    dew_point,
+    humidity_status,
+    loop_comfort,
+    surface_humidity,
     hourly_comparison,
     hourly_profile,
     rank_rooms,
@@ -103,6 +107,13 @@ from .const import (
     CONF_COMFORT_TIME,
     CONF_PERIODS,
     CONF_DAY_TEMP,
+    CONF_LOOP_TEMPS,
+    CONF_ROOM_HUMIDITY,
+    DEFAULT_F_RSI,
+    HUMIDITY_HIGH,
+    HUMIDITY_LOW,
+    SURFACE_RH_MOLD,
+    SURFACE_RH_WARNING,
     CONF_FIREPLACE_CLIMATE,
     CONF_FIREPLACE_TEMP_SENSOR,
     CONF_FIREPLACE_THRESHOLD,
@@ -166,6 +177,7 @@ from .recorder_history import (
     async_backfill_observations,
     async_boiler_trace,
     async_climate_samples,
+    async_room_traces,
 )
 from .statistics import (
     async_daily_history,
@@ -234,6 +246,12 @@ class RoomSchedule:
     optimum_start: bool
     # Comfort periods of the day; when set they replace the night window.
     periods: tuple[tuple[time, time], ...] = ()
+    # Own comfort temperature per thermostat (overrides day_temp for that loop).
+    loop_temps: dict[str, float] = field(default_factory=dict)
+
+    def comfort_for(self, entity_id: str) -> float | None:
+        """Comfort temperature of one loop: its own, else the room's day temperature."""
+        return loop_comfort(entity_id, self.day_temp, self.loop_temps)
 
 
 @dataclass(slots=True)
@@ -365,6 +383,11 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             comfort_time=parse_time(room.get(CONF_COMFORT_TIME) or DEFAULT_COMFORT_TIME),
             optimum_start=bool(room.get(CONF_OPTIMUM_START, False)),
             periods=parse_periods(room.get(CONF_PERIODS)),
+            loop_temps={
+                entity_id: float(value)
+                for entity_id, value in (room.get(CONF_LOOP_TEMPS) or {}).items()
+                if value is not None and entity_id in room.get(CONF_ROOM_CLIMATES, [])
+            },
         )
 
     # Backwards compatible name used by entities.
@@ -898,6 +921,22 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             self.hass, numeric, binary, valves, BOILER_TRACE_HOURS, BOILER_TRACE_STEP
         )
 
+    async def async_room_traces(
+        self, hours: int, room_ids: list[str] | None = None
+    ) -> dict[str, Any]:
+        """History of temperature, target, heating and humidity per room."""
+        rooms = {
+            room[CONF_ROOM_ID]: {
+                "climates": list(room.get(CONF_ROOM_CLIMATES, [])),
+                "humidity": list(room.get(CONF_ROOM_HUMIDITY) or []),
+            }
+            for room in self.rooms
+            if room_ids is None or room[CONF_ROOM_ID] in room_ids
+        }
+        return await async_room_traces(
+            self.hass, rooms, self.config.get(CONF_OUTDOOR_SENSOR), hours
+        )
+
     async def _async_nightly_baseline(self, _now: datetime) -> None:
         await self.async_recalculate_baseline()
         await self.async_request_refresh()
@@ -920,6 +959,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 state.attributes.get(ATTR_CURRENT_TEMPERATURE)
             ),
             "target_temperature": _float_or_none(state.attributes.get(ATTR_TEMPERATURE)),
+            "current_humidity": _float_or_none(state.attributes.get("current_humidity")),
             "min_temp": _float_or_none(state.attributes.get(ATTR_MIN_TEMP)),
             "max_temp": _float_or_none(state.attributes.get(ATTR_MAX_TEMP)),
             "step": _float_or_none(state.attributes.get(ATTR_TARGET_TEMP_STEP)),
@@ -942,7 +982,9 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 }
             )
         valve_mean, valve_max = valve_stats([v["position"] for v in valves])
+        humidity = self.room_humidity(room, loops)
         return {
+            "humidity": humidity,
             "loops": loops,
             "aircos": aircos,
             "valves": valves,
@@ -952,6 +994,40 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             "target_temperature": _mean([loop["target_temperature"] for loop in available]),
             "heating": (any(a in HEATING_ACTIONS for a in actions) if actions else None),
             "airco_active": self._airco_active(aircos),
+        }
+
+    def room_humidity(
+        self, room: dict[str, Any], loops: list[dict[str, Any]] | None = None
+    ) -> float | None:
+        """Relative humidity of a room: its humidity sensors, else the thermostats."""
+        values = []
+        for entity_id in room.get(CONF_ROOM_HUMIDITY) or []:
+            state = self.hass.states.get(entity_id)
+            if state is not None:
+                values.append(_float_or_none(state.state))
+        mean = _mean(values)
+        if mean is not None:
+            return mean
+        if loops is None:
+            loops = [self._climate_info(e) for e in room.get(CONF_ROOM_CLIMATES, [])]
+        return _mean([loop.get("current_humidity") for loop in loops if loop.get("available")])
+
+    def humidity_info(self, room: dict[str, Any], measured: dict[str, Any]) -> dict[str, Any]:
+        """Dew point, estimated wall surface humidity and a mould risk status."""
+        humidity = measured.get("humidity")
+        inside = measured.get("current_temperature")
+        wall, surface = surface_humidity(
+            inside, humidity, self.outdoor_temperature(), DEFAULT_F_RSI
+        )
+        return {
+            "humidity": humidity,
+            "dew_point": dew_point(inside, humidity),
+            "wall_temperature": wall,
+            "surface_humidity": surface,
+            "status": humidity_status(
+                humidity, surface, HUMIDITY_LOW, HUMIDITY_HIGH, SURFACE_RH_WARNING, SURFACE_RH_MOLD
+            ),
+            "source": "sensor" if room.get(CONF_ROOM_HUMIDITY) else "thermostat",
         }
 
     @staticmethod
@@ -1035,6 +1111,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     ) -> float | None:
         """Return the temperature the room should have during the day."""
         schedule = self.schedule(room)
+        if schedule.loop_temps:
+            own = _mean([schedule.comfort_for(e) for e in room.get(CONF_ROOM_CLIMATES, [])])
+            if own is not None:
+                return own
         if schedule.day_temp is not None:
             return schedule.day_temp
         state = self._stored["room_state"].get(room[CONF_ROOM_ID], {})
@@ -1144,7 +1224,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 await self._async_apply_room(room, schedule, state)
                 changed = True
             elif not wanted and state["active"]:
-                await self._async_restore_room(state, schedule.day_temp)
+                await self._async_restore_room(state, schedule)
                 if switches_on:
                     # Restored by the schedule: do not lower again this night.
                     state["restored_at"] = now.isoformat()
@@ -1200,14 +1280,15 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         _LOGGER.debug("Night setback applied in %s: %s", room.get(CONF_ROOM_NAME), entities)
 
     async def _async_restore_room(
-        self, state: dict[str, Any], day_temp: float | None
+        self, state: dict[str, Any], schedule: RoomSchedule | None
     ) -> None:
         """Restore the comfort temperature of all loops in a room."""
         for entity_id, values in state.get("entities", {}).items():
             climate = self.hass.states.get(entity_id)
             if climate is None or climate.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 continue
-            comfort = day_temp if day_temp is not None else values["original"]
+            own = schedule.comfort_for(entity_id) if schedule is not None else None
+            comfort = own if own is not None else values["original"]
             target = restore_value(
                 _float_or_none(climate.attributes.get(ATTR_TEMPERATURE)),
                 values["applied"],
@@ -1234,20 +1315,93 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         return True
 
     async def async_apply_day_temperature(self, room: dict[str, Any]) -> None:
-        """Set the day temperature right away (when not in night setback)."""
+        """Apply the comfort temperature(s) of a room right away.
+
+        Outside the setback every loop is set to its comfort temperature. While
+        the room is lowered, the restore value is updated and a relative
+        setback follows the new comfort temperature, so the change also counts
+        tonight (a loop that was changed by hand during the night is left alone).
+        """
         schedule = self.schedule(room)
-        if schedule.day_temp is None or self.room_setback_active(room[CONF_ROOM_ID]):
+        if schedule.day_temp is None and not schedule.loop_temps:
+            return
+        state = self._stored["room_state"].get(room[CONF_ROOM_ID], {})
+        if state.get("active"):
+            await self._async_update_lowered(room, schedule, state)
             return
         for entity_id in room.get(CONF_ROOM_CLIMATES, []):
+            comfort = schedule.comfort_for(entity_id)
             climate = self.hass.states.get(entity_id)
-            if climate is None or climate.state in (
+            if comfort is None or climate is None or climate.state in (
                 STATE_UNAVAILABLE,
                 STATE_UNKNOWN,
                 HVACMode.OFF,
             ):
                 continue
-            if _float_or_none(climate.attributes.get(ATTR_TEMPERATURE)) != schedule.day_temp:
-                await self._async_set_temperature(entity_id, schedule.day_temp)
+            if _float_or_none(climate.attributes.get(ATTR_TEMPERATURE)) != comfort:
+                await self._async_set_temperature(entity_id, comfort)
+
+    async def _async_update_lowered(
+        self, room: dict[str, Any], schedule: RoomSchedule, state: dict[str, Any]
+    ) -> None:
+        """Move a running setback along with a new comfort temperature."""
+        changed = False
+        for entity_id, values in state.get("entities", {}).items():
+            comfort = schedule.comfort_for(entity_id)
+            climate = self.hass.states.get(entity_id)
+            if comfort is None or climate is None or comfort == values["original"]:
+                continue
+            current = _float_or_none(climate.attributes.get(ATTR_TEMPERATURE))
+            if current is not None and abs(current - values["applied"]) > 0.05:
+                continue  # changed by hand tonight: the manual setting wins
+            min_temp = _float_or_none(climate.attributes.get(ATTR_MIN_TEMP))
+            if schedule.night_temp is not None:
+                applied = max(schedule.night_temp, min_temp) if min_temp is not None else schedule.night_temp
+            else:
+                applied = setback_target(
+                    comfort,
+                    schedule.offset,
+                    min_temp,
+                    _float_or_none(climate.attributes.get(ATTR_TARGET_TEMP_STEP)),
+                )
+            applied = min(applied, comfort)
+            if applied != current and not await self._async_set_temperature(entity_id, applied):
+                continue
+            values["original"] = comfort
+            values["applied"] = applied
+            changed = True
+        if changed:
+            self._async_save()
+
+    def comfort_overview(self) -> list[dict[str, Any]]:
+        """Comfort temperature of every room and thermostat (for the panel)."""
+        result = []
+        for room in self.rooms:
+            schedule = self.schedule(room)
+            loops = []
+            for entity_id in room.get(CONF_ROOM_CLIMATES, []):
+                info = self._climate_info(entity_id)
+                loops.append(
+                    {
+                        "entity_id": entity_id,
+                        "name": info.get("name", entity_id),
+                        "own": schedule.loop_temps.get(entity_id),
+                        "comfort": schedule.comfort_for(entity_id)
+                        if schedule.comfort_for(entity_id) is not None
+                        else self.comfort_target(entity_id),
+                        "target": info.get("target_temperature"),
+                        "step": info.get("step"),
+                    }
+                )
+            result.append(
+                {
+                    "room_id": room[CONF_ROOM_ID],
+                    "day_temp": schedule.day_temp,
+                    "comfort": self.comfort_temperature(room),
+                    "loops": loops,
+                }
+            )
+        return result
 
     async def async_set_room_temperature(self, room: dict[str, Any], temperature: float) -> list[str]:
         """Set all floor heating loops of a room to one temperature."""
