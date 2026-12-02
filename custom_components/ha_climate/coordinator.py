@@ -172,6 +172,7 @@ from .const import (
     DEFAULT_NIGHT_START,
     DOMAIN,
     FIREPLACE_EXCLUDE_MINUTES,
+    PRESENCE_EXCLUDE_MINUTES,
     FIREPLACE_HEATING_COOLDOWN,
     FIREPLACE_RISE_WINDOW,
     HEATING_ACTIONS,
@@ -191,6 +192,15 @@ from .advice import (
     build_advice,
     summarize_setpoints,
     window_hours,
+)
+from .period_history import (
+    PRESENCE_MODES,
+    add_minutes,
+    comfort_segments,
+    is_comfort_event,
+    presence_day_modes,
+    presence_minutes,
+    split_periods,
 )
 from .recorder_history import (
     async_backfill_observations,
@@ -492,6 +502,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 history["models"].get(room[CONF_ROOM_ID])
             )
         self._log_night_setting_changes()
+        self._migrate_history_from_events()
         self._track_period()
 
     # ------------------------------------------------------------------
@@ -572,6 +583,28 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     # ------------------------------------------------------------------
     # Setting periods: what did each night setting achieve?
     # ------------------------------------------------------------------
+    def _comfort_key(self) -> dict[str, Any]:
+        """Configured comfort temperatures (only plain dicts: compared after a JSON round trip)."""
+        rooms: dict[str, Any] = {}
+        values: list[float] = []
+        for room in self.rooms:
+            day = _float_or_none(room.get(CONF_DAY_TEMP))
+            loops = {
+                entity_id: round(float(value), 2)
+                for entity_id, value in sorted((room.get(CONF_LOOP_TEMPS) or {}).items())
+                if value is not None
+            }
+            if day is None and not loops:
+                continue
+            rooms[room[CONF_ROOM_ID]] = {
+                "day": round(day, 2) if day is not None else None,
+                "loops": loops,
+            }
+            own = [day] if day is not None else list(loops.values())
+            values.append(sum(own) / len(own))
+        avg = round(sum(values) / len(values), 2) if values else None
+        return {"rooms": rooms, "avg": avg, "count": len(values)}
+
     def _setting_key(self) -> dict[str, Any]:
         rooms = {
             room[CONF_ROOM_ID]: (
@@ -579,19 +612,105 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             )
             for room in self.floor_rooms
         }
-        return {"master": self.master_enabled, "global": self._night_description(), "rooms": rooms}
+        return {
+            "master": self.master_enabled,
+            "global": self._night_description(),
+            "rooms": rooms,
+            "comfort": self._comfort_key(),
+        }
 
     def _setting_text(self, key: dict[str, Any]) -> str:
         if not key["master"]:
-            return "Nachtverlaging uit"
-        names = {room[CONF_ROOM_ID]: room[CONF_ROOM_NAME] for room in self.rooms}
-        text = f"Nachtverlaging {key['global']}"
-        other = [
-            f"{names.get(room_id, room_id)}: {desc}"
-            for room_id, desc in key["rooms"].items()
-            if desc != key["global"]
-        ]
-        return f"{text} ({'; '.join(other)})" if other else text
+            text = "Nachtverlaging uit"
+        else:
+            names = {room[CONF_ROOM_ID]: room[CONF_ROOM_NAME] for room in self.rooms}
+            text = f"Nachtverlaging {key['global']}"
+            other = [
+                f"{names.get(room_id, room_id)}: {desc}"
+                for room_id, desc in key["rooms"].items()
+                if desc != key["global"]
+            ]
+            if other:
+                text = f"{text} ({'; '.join(other)})"
+        comfort = key.get("comfort") or {}
+        if comfort.get("avg") is not None:
+            label = "comfort gem." if (comfort.get("count") or 0) > 1 else "comfort"
+            text += f" · {label} {comfort['avg']:.1f} °C".replace(".", ",")
+        elif comfort.get("until"):
+            text += " · comfort van vóór de wijziging"
+        return text
+
+    def _comfort_history_key(
+        self, segment: dict[str, Any], following: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Comfort part of the key of a reconstructed (earlier) comfort segment."""
+        if segment["last"]:
+            return self._comfort_key()
+        count = self._comfort_key()["count"]
+        return {
+            "rooms": None,
+            "avg": segment["avg"],
+            "count": count,
+            "until": following["from"].isoformat() if following and following["from"] else None,
+        }
+
+    def _local_events(self) -> list[tuple[datetime, str]]:
+        result = []
+        for event in self._history["events"]:
+            moment = dt_util.parse_datetime(event.get("ts") or "")
+            if moment is not None:
+                result.append((dt_util.as_local(moment), str(event.get("text") or "")))
+        return result
+
+    def _migrate_history_from_events(self) -> None:
+        """Older versions only logged comfort and presence changes as events.
+
+        The stored periods are split where the comfort temperature changed and
+        the minutes of partly home / away / vacation by hand are counted per
+        day. Nothing is removed: the old periods are kept as a backup.
+        """
+        history = self._history
+        changed = False
+        periods = history["periods"]
+        if periods and any("comfort" not in p["key"] for p in periods):
+            history.setdefault("periods_backup", [dict(p) for p in periods])
+            start = date.fromisoformat(periods[0]["start"])
+            changes = [
+                (moment, text)
+                for moment, text in self._local_events()
+                if is_comfort_event(text) and moment.date() >= start - timedelta(days=1)
+            ]
+            segments = comfort_segments(changes, self._comfort_key()["avg"])
+            new = split_periods(periods, segments, self._comfort_history_key)
+            for period in new:
+                period["text"] = self._setting_text(period["key"])
+            history["periods"] = new
+            changed = True
+        if "presence_minutes" not in history:
+            history["presence_minutes"] = presence_minutes(self._local_events(), dt_util.now())
+            changed = True
+        if changed:
+            self._async_save_history()
+
+    def _track_presence_minute(self, now: datetime) -> None:
+        """Count the minutes of partly home / away / vacation chosen by hand."""
+        override = self._stored.get("presence")
+        if not override or override.get("mode") not in PRESENCE_MODES:
+            return
+        add_minutes(
+            self._history.setdefault("presence_minutes", {}),
+            override["mode"],
+            now,
+            now + timedelta(minutes=1),
+        )
+        if now.minute % 15 == 0:
+            self._async_save_history()
+
+    def presence_days(self) -> dict[date, str]:
+        """Days with partly home / away / vacation by hand (measured apart)."""
+        return presence_day_modes(
+            self._history.get("presence_minutes", {}), PRESENCE_EXCLUDE_MINUTES
+        )
 
     def _track_period(self, now: datetime | None = None) -> None:
         """Start a new setting period when the night settings changed.
@@ -610,6 +729,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 "night_start": str(cfg.get(CONF_NIGHT_START) or DEFAULT_NIGHT_START)[:5],
                 "night_end": str(cfg.get(CONF_NIGHT_END) or DEFAULT_NIGHT_END)[:5],
                 "night_offset": float(cfg.get(CONF_NIGHT_OFFSET, DEFAULT_NIGHT_OFFSET)),
+                "comfort_avg": key["comfort"]["avg"],
             },
         }
         periods: list[dict[str, Any]] = self._history["periods"]
@@ -627,19 +747,42 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         periods.append({"start": effective.isoformat(), **entry})
         self._async_save_history()
 
-    def setting_periods(self) -> list[dict[str, Any]]:
-        """Measured result of every setting period since the savings start."""
-        periods = self._history.get("periods", [])
-        if not periods:
-            return []
+    def _measured_rows(self) -> list[dict[str, Any]]:
         today = dt_util.now().date()
         start = self._measurement_start()
-        fireplace_days, _ = self._excluded_days()
-        rows = [
+        return [
             r
             for r in self._day_rows(self._stored_records(start, today), include_today=False)
             if r["gas"] is not None and r["expected"] is not None
         ]
+
+    @staticmethod
+    def _result(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        expected = sum(r["expected"] for r in rows)
+        actual = sum(r["gas"] for r in rows)
+        return {
+            "days": len(rows),
+            "expected": expected,
+            "actual": actual,
+            "saved": expected - actual,
+            "fraction": (expected - actual) / expected if expected > 0 else None,
+            "per_day": (expected - actual) / len(rows) if rows else None,
+        }
+
+    def setting_periods(self) -> list[dict[str, Any]]:
+        """Measured result of every setting period since the savings start.
+
+        Days with the fireplace and days with partly home / away / vacation by
+        hand are not normal days for a setting: they are left out (the
+        presence days are measured apart, see ``presence_periods``).
+        """
+        periods = self._history.get("periods", [])
+        if not periods:
+            return []
+        start = self._measurement_start()
+        fireplace_days, _ = self._excluded_days()
+        presence_days = self.presence_days()
+        rows = self._measured_rows()
         result = []
         for index, period in enumerate(periods):
             begin = date.fromisoformat(period["start"])
@@ -659,9 +802,17 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 if begin <= date.fromisoformat(r["date"])
                 and (end is None or date.fromisoformat(r["date"]) < end)
             ]
-            used = [r for r in in_period if date.fromisoformat(r["date"]) not in fireplace_days]
-            expected = sum(r["expected"] for r in used)
-            actual = sum(r["gas"] for r in used)
+            fireplace = [r for r in in_period if date.fromisoformat(r["date"]) in fireplace_days]
+            presence: dict[str, int] = {}
+            used = []
+            for r in in_period:
+                day = date.fromisoformat(r["date"])
+                if day in fireplace_days:
+                    continue
+                if (mode := presence_days.get(day)) is not None:
+                    presence[mode] = presence.get(mode, 0) + 1
+                    continue
+                used.append(r)
             result.append(
                 {
                     "start": max(begin, start).isoformat(),
@@ -670,13 +821,41 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                     "text": period["text"],
                     "settings": period.get("settings"),
                     "predicted": period.get("predicted"),
-                    "days": len(used),
-                    "fireplace_days": len(in_period) - len(used),
-                    "expected": expected,
-                    "actual": actual,
-                    "saved": expected - actual,
-                    "fraction": (expected - actual) / expected if expected > 0 else None,
-                    "per_day": (expected - actual) / len(used) if used else None,
+                    "fireplace_days": len(fireplace),
+                    "presence_days": presence,
+                    **self._result(used),
+                }
+            )
+        return result
+
+    def presence_periods(self) -> list[dict[str, Any]]:
+        """Measured result of the days with partly home / away / vacation by hand."""
+        presence_days = self.presence_days()
+        if not presence_days:
+            return []
+        fireplace_days, _ = self._excluded_days()
+        rows = [
+            r
+            for r in self._measured_rows()
+            if (day := date.fromisoformat(r["date"])) in presence_days
+            and day not in fireplace_days
+        ]
+        texts = {
+            "partial": "Deels thuis (knop)",
+            "away": "Afwezig (handmatig)",
+            "vacation": "Vakantie",
+        }
+        result = []
+        for mode in PRESENCE_MODES:
+            own = [r for r in rows if presence_days[date.fromisoformat(r["date"])] == mode]
+            if not own:
+                continue
+            result.append(
+                {
+                    "mode": mode,
+                    "text": texts[mode],
+                    "dates": [r["date"] for r in own],
+                    **self._result(own),
                 }
             )
         return result
@@ -856,6 +1035,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             self._track_boiler(now, sample=True)
         self._learn(now)
         await self._async_evaluate_setback(now)
+        self._track_presence_minute(now)
         await self._async_evaluate_aircos(now)
         self.async_update_listeners()
 

@@ -10,7 +10,7 @@ NAME: Final = "HA Climate"
 # Version of the code that is running (kept equal to manifest.json and the
 # panel). Loaded once at start, so the panel can tell when Home Assistant still
 # runs an older version after an update and needs a restart.
-VERSION: Final = "2.11.2"
+VERSION: Final = "2.12.0"
 
 # --- Configuration keys -----------------------------------------------------
 CONF_OUTDOOR_SENSOR: Final = "outdoor_sensor"
@@ -143,6 +143,9 @@ FIREPLACE_RISE_WINDOW: Final = timedelta(minutes=60)
 FIREPLACE_HEATING_COOLDOWN: Final = timedelta(minutes=60)
 # A day is excluded from the baseline when the fireplace burned at least this long.
 FIREPLACE_EXCLUDE_MINUTES: Final = 30
+# A day with partly home / away / vacation by hand for at least this long is
+# measured apart from the setting periods.
+PRESENCE_EXCLUDE_MINUTES: Final = 60
 # Days with fewer degree days are ignored for the baseline (mostly hot water usage).
 BASELINE_MIN_DEGREE_DAYS: Final = 1.0
 # Minimum number of usable days before a baseline is considered valid.

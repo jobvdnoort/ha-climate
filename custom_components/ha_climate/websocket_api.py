@@ -472,6 +472,7 @@ async def ws_state(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
             "rooms": [_room_payload(coordinator, room) for room in coordinator.rooms],
             "ranking": coordinator.room_ranking(),
             "periods": coordinator.setting_periods(),
+            "presence_periods": coordinator.presence_periods(),
             "now": dt_util.now().isoformat(),
         },
     )
