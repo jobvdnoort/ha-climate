@@ -23,6 +23,7 @@ calc = _load("calculations")
 thermal = _load("thermal")
 boiler = _load("boiler")
 advice = _load("advice")
+period_history = _load("period_history")
 
 
 @pytest.fixture
