@@ -26,6 +26,7 @@ from homeassistant.components.climate import (
     SERVICE_SET_TEMPERATURE,
     HVACMode,
 )
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_ENTITY_ID,
@@ -84,7 +85,11 @@ from .calculations import (
     money,
     parse_periods,
     parse_time,
+    GUARD_MAX_ATTEMPTS,
+    GUARD_SETTLE,
+    guard_action,
     restore_value,
+    same_temperature,
     setback_target,
 )
 from .const import (
@@ -126,6 +131,10 @@ from .const import (
     DEFAULT_AWAY_OFFSET,
     DEFAULT_OCCUPANCY_TIMEOUT,
     DEFAULT_VACATION_TEMP,
+    DEFAULT_MANUAL_CHANGES,
+    CONF_MANUAL_CHANGES,
+    EVENT_MANUAL_CHANGE,
+    MANUAL_CHANGE_MODES,
     HOME_STATES,
     CONF_ROOM_HUMIDITY,
     DEFAULT_F_RSI,
@@ -252,6 +261,11 @@ def _on_off(value: Any) -> bool | None:
     return None
 
 
+def _fmt(value: float | None) -> str:
+    """Temperature as Dutch text (19,5 °C)."""
+    return "–" if value is None else f"{value:.1f} °C".replace(".", ",")
+
+
 def _mean(values: list[float | None]) -> float | None:
     clean = [v for v in values if v is not None]
     return sum(clean) / len(clean) if clean else None
@@ -336,6 +350,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         self._unsub: list[CALLBACK_TYPE] = []
         self._setback_lock = asyncio.Lock()
         self._left_at: dict[str, datetime] = {}
+        # Deviations being handled per thermostat (see guard_action).
+        self._guards: dict[str, dict[str, Any]] = {}
+        # When HA Climate last set each thermostat (the state may follow later).
+        self._written_at: dict[str, datetime] = {}
         # Last moment each occupancy sensor was seen "on" (since this start).
         self._occupied_at: dict[str, datetime] = {}
         self.baseline: BaselineResult | None = None
@@ -463,6 +481,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         stored.setdefault("presence", None)
         # Airco control per room: {"desired": bool|None, "until": iso|None}
         stored.setdefault("airco", {})
+        # Guard: last setpoint HA Climate set or accepted per thermostat, and
+        # temporary manual setpoints {"climate.x": {"target", "mode", "since", "by"}}.
+        stored.setdefault("known", {})
+        stored.setdefault("overrides", {})
         stored.setdefault(
             "installed_on",
             min([*stored["savings"].keys(), dt_util.now().date().isoformat()]),
@@ -1021,8 +1043,8 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     # ------------------------------------------------------------------
     # Periodic tick (every minute)
     # ------------------------------------------------------------------
-    async def _async_tick(self, now: datetime) -> None:
-        """Evaluate fireplace, thermal model and night setback."""
+    async def _async_tick(self, now: datetime, resync: bool = False) -> None:
+        """Evaluate fireplace, thermal model, night setback and the setpoint guard."""
         now = dt_util.as_local(now)
         if self.fireplace_configured:
             self._evaluate_fireplace(now)
@@ -1035,6 +1057,7 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             self._track_boiler(now, sample=True)
         self._learn(now)
         await self._async_evaluate_setback(now)
+        await self._async_guard(now, resync=resync)
         self._track_presence_minute(now)
         await self._async_evaluate_aircos(now)
         self.async_update_listeners()
@@ -1545,6 +1568,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             ):
                 continue
             original = _float_or_none(climate.attributes.get(ATTR_TEMPERATURE))
+            if self.guarding and (comfort := schedule.comfort_for(entity_id)) is not None:
+                # HA Climate is the boss: lower from the comfort temperature,
+                # not from whatever the thermostat happens to be on.
+                original = comfort
             if original is None:
                 continue
             target = self._lowered_target(schedule, climate.attributes, original, mode)
@@ -1593,7 +1620,16 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         except (HomeAssistantError, ValueError) as err:
             _LOGGER.warning("Could not set %s to %.1f °C: %s", entity_id, temperature, err)
             return False
+        self._remember(entity_id, temperature)
+        self._written_at[entity_id] = dt_util.utcnow()
         return True
+
+    def _remember(self, entity_id: str, temperature: float) -> None:
+        """Remember the setpoint HA Climate set or accepted on a thermostat."""
+        known: dict[str, float] = self._stored.setdefault("known", {})
+        if known.get(entity_id) != temperature:
+            known[entity_id] = temperature
+            self._async_save()
 
     async def async_apply_day_temperature(self, room: dict[str, Any]) -> None:
         """Apply the comfort temperature(s) of a room right away.
@@ -1606,9 +1642,15 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         schedule = self.schedule(room)
         if schedule.day_temp is None and not schedule.loop_temps:
             return
+        # A new comfort temperature replaces a temporary setpoint of the room.
+        overrides: dict[str, Any] = self._stored.setdefault("overrides", {})
+        if any(overrides.pop(e, None) for e in room.get(CONF_ROOM_CLIMATES, [])):
+            self._async_save()
         state = self._stored["room_state"].get(room[CONF_ROOM_ID], {})
         if state.get("active"):
             await self._async_update_lowered(room, schedule, state)
+            if self.guarding:
+                await self._async_guard(dt_util.now(), resync=True)
             return
         for entity_id in room.get(CONF_ROOM_CLIMATES, []):
             comfort = schedule.comfort_for(entity_id)
@@ -1648,6 +1690,237 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             changed = True
         if changed:
             self._async_save()
+
+    # ------------------------------------------------------------------
+    # HA Climate is the boss: guard the thermostat setpoints
+    # ------------------------------------------------------------------
+    @property
+    def manual_changes(self) -> str:
+        """What happens with a setpoint changed outside HA Climate."""
+        value = self.config.get(CONF_MANUAL_CHANGES) or DEFAULT_MANUAL_CHANGES
+        return value if value in MANUAL_CHANGE_MODES else DEFAULT_MANUAL_CHANGES
+
+    @property
+    def guarding(self) -> bool:
+        """Whether HA Climate keeps the thermostats on its own setpoints."""
+        return self.manual_changes != "ignore"
+
+    def room_mode(self, room: dict[str, Any]) -> str:
+        """Current switching state of a room: "comfort" or the setback mode."""
+        state = self._stored["room_state"].get(room[CONF_ROOM_ID], {})
+        return state.get("mode", "night") if state.get("active") else "comfort"
+
+    def scheduled_target(
+        self, room: dict[str, Any], entity_id: str, schedule: RoomSchedule | None = None
+    ) -> float | None:
+        """Setpoint a loop should have now by the schedule (None: no comfort known)."""
+        schedule = schedule or self.schedule(room)
+        comfort = schedule.comfort_for(entity_id)
+        climate = self.hass.states.get(entity_id)
+        if comfort is None or climate is None:
+            return None
+        attributes = climate.attributes
+        state = self._stored["room_state"].get(room[CONF_ROOM_ID], {})
+        target = comfort
+        if state.get("active"):
+            target = min(
+                self._lowered_target(schedule, attributes, comfort, state.get("mode", "night")),
+                comfort,
+            )
+        if (low := _float_or_none(attributes.get(ATTR_MIN_TEMP))) is not None:
+            target = max(target, low)
+        if (high := _float_or_none(attributes.get(ATTR_MAX_TEMP))) is not None:
+            target = min(target, high)
+        return target
+
+    def override(self, room: dict[str, Any], entity_id: str) -> dict[str, Any] | None:
+        """The temporary setpoint of a loop, while it still applies."""
+        override = self._stored.get("overrides", {}).get(entity_id)
+        if override is None or override.get("mode") != self.room_mode(room):
+            return None
+        return override
+
+    def desired_target(self, room: dict[str, Any], entity_id: str) -> float | None:
+        """Setpoint HA Climate wants on a loop right now."""
+        if (override := self.override(room, entity_id)) is not None:
+            return override["target"]
+        return self.scheduled_target(room, entity_id)
+
+    def _set_override(
+        self, room: dict[str, Any], entity_id: str, target: float, by: str
+    ) -> None:
+        """Keep a setpoint until the next switching moment of the room."""
+        scheduled = self.scheduled_target(room, entity_id)
+        overrides: dict[str, Any] = self._stored.setdefault("overrides", {})
+        if scheduled is None or same_temperature(target, scheduled):
+            overrides.pop(entity_id, None)
+        else:
+            overrides[entity_id] = {
+                "target": target,
+                "mode": self.room_mode(room),
+                "since": dt_util.now().isoformat(),
+                "by": by,
+            }
+        self._async_save()
+
+    async def async_resume_schedule(self, room: dict[str, Any] | None = None) -> None:
+        """Drop temporary setpoints and put the thermostats back on the schedule."""
+        overrides: dict[str, Any] = self._stored.setdefault("overrides", {})
+        entities = room.get(CONF_ROOM_CLIMATES, []) if room else list(overrides)
+        for entity_id in entities:
+            overrides.pop(entity_id, None)
+            self._guards.pop(entity_id, None)
+        if room is None:
+            self._guards.clear()
+        self._async_save()
+        await self._async_guard(dt_util.now(), resync=True)
+        self.async_update_listeners()
+
+    async def _async_guard(self, now: datetime, resync: bool = False) -> None:
+        """Keep every floor heating loop on the setpoint HA Climate wants.
+
+        A setpoint changed elsewhere (another card, an automation, the bus or a
+        device reset) is set back, or kept until the next switching moment, and
+        reported. ``resync`` sets everything back silently (e.g. after choosing
+        "Automatisch").
+        """
+        if not self.guarding:
+            return
+        async with self._setback_lock:
+            await self._async_guard_locked(dt_util.as_local(now), resync)
+
+    async def _async_guard_locked(self, now: datetime, resync: bool) -> None:
+        overrides: dict[str, Any] = self._stored.setdefault("overrides", {})
+        known: dict[str, float] = self._stored.setdefault("known", {})
+        changed = False
+        for room in self.floor_rooms:
+            schedule = self.schedule(room)
+            mode = self.room_mode(room)
+            state = self._stored["room_state"].get(room[CONF_ROOM_ID], {})
+            for entity_id in room.get(CONF_ROOM_CLIMATES, []):
+                override = overrides.get(entity_id)
+                if override is not None and override.get("mode") != mode:
+                    overrides.pop(entity_id)  # next switching moment: back to the schedule
+                    override = None
+                    changed = True
+                climate = self.hass.states.get(entity_id)
+                if climate is None or climate.state in (
+                    STATE_UNAVAILABLE,
+                    STATE_UNKNOWN,
+                    HVACMode.OFF,
+                ):
+                    continue
+                current = _float_or_none(climate.attributes.get(ATTR_TEMPERATURE))
+                scheduled = self.scheduled_target(room, entity_id, schedule)
+                if current is None or scheduled is None:
+                    continue
+                if state.get("active"):
+                    # Keep the setback bookkeeping in line, so the morning
+                    # restores the comfort temperature.
+                    entry = {"original": schedule.comfort_for(entity_id), "applied": scheduled}
+                    if state.setdefault("entities", {}).get(entity_id) != entry:
+                        state["entities"][entity_id] = entry
+                        changed = True
+                desired = override["target"] if override else scheduled
+                step = _float_or_none(climate.attributes.get(ATTR_TARGET_TEMP_STEP))
+                written = self._written_at.get(entity_id)
+                if (
+                    not resync
+                    and written is not None
+                    and dt_util.utcnow() - written < GUARD_SETTLE
+                    and not same_temperature(current, desired, step)
+                ):
+                    continue  # just set: give the thermostat time to report it
+                action, guard = guard_action(
+                    current, desired, known.get(entity_id), self._guards.get(entity_id), now, step
+                )
+                if resync and action != "ok":
+                    action, guard = "sync", None
+                if guard is None:
+                    self._guards.pop(entity_id, None)
+                else:
+                    self._guards[entity_id] = guard
+                if action == "ok":
+                    if not same_temperature(known.get(entity_id), current, step):
+                        self._remember(entity_id, current)
+                elif action in ("sync", "retry"):
+                    await self._async_set_temperature(entity_id, desired)
+                elif action == "changed":
+                    if self.manual_changes == "temporary":
+                        overrides[entity_id] = {
+                            "target": current,
+                            "mode": mode,
+                            "since": now.isoformat(),
+                            "by": "extern",
+                        }
+                        self._remember(entity_id, current)
+                        self._guards.pop(entity_id, None)
+                        changed = True
+                    else:
+                        await self._async_set_temperature(entity_id, desired)
+                    await self._async_report_change(room, climate, current, desired)
+                elif action == "give_up":
+                    await self._async_report_change(room, climate, current, desired, failed=True)
+        if changed:
+            self._async_save()
+
+    async def _async_report_change(
+        self,
+        room: dict[str, Any],
+        climate: Any,
+        current: float,
+        desired: float,
+        failed: bool = False,
+    ) -> None:
+        """Notify that a thermostat was changed outside HA Climate."""
+        entity_id = climate.entity_id
+        name = climate.attributes.get("friendly_name", entity_id)
+        who = "buiten HA Climate (een andere kaart, automatisering, de thermostaat of de bus)"
+        user_id = climate.context.user_id if climate.context else None
+        if user_id and (user := await self.hass.auth.async_get_user(user_id)):
+            who = f"door {user.name} buiten HA Climate"
+        kept = self.manual_changes == "temporary" and not failed
+        if failed:
+            outcome = (
+                f"HA Climate heeft {GUARD_MAX_ATTEMPTS - 1}× geprobeerd hem terug te zetten naar "
+                f"{_fmt(desired)}, maar de thermostaat springt steeds terug. Controleer de "
+                "thermostaat of de actor (bijv. een setpoint die na een reset of "
+                "ETS-download wordt overschreven)."
+            )
+        elif kept:
+            outcome = (
+                f"De waarde blijft staan tot het volgende schakelmoment; daarna volgt "
+                f"{room[CONF_ROOM_NAME]} weer het schema."
+            )
+        else:
+            outcome = f"HA Climate heeft hem teruggezet naar {_fmt(desired)}."
+        message = (
+            f"**{name}** ({room[CONF_ROOM_NAME]}) is {who} op {_fmt(current)} gezet. {outcome}"
+        )
+        persistent_notification.async_create(
+            self.hass,
+            message,
+            title="HA Climate: thermostaat handmatig gewijzigd",
+            notification_id=f"{DOMAIN}_manual_{entity_id}",
+        )
+        self.log_event(
+            "manual",
+            f"{name}: {_fmt(current)} {who}"
+            + (" – terugzetten lukt niet" if failed else " – aangehouden" if kept else f" – teruggezet naar {_fmt(desired)}"),
+            room[CONF_ROOM_ID],
+        )
+        self.hass.bus.async_fire(
+            EVENT_MANUAL_CHANGE,
+            {
+                "entity_id": entity_id,
+                "room_id": room[CONF_ROOM_ID],
+                "room": room[CONF_ROOM_NAME],
+                "temperature": current,
+                "desired": desired,
+                "action": "failed" if failed else "kept" if kept else "reverted",
+                "user_id": user_id,
+            },
+        )
 
     def comfort_overview(self) -> list[dict[str, Any]]:
         """Comfort temperature of every room and thermostat (for the panel)."""
@@ -1693,6 +1966,9 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 target = min(target, info["max_temp"])
             if await self._async_set_temperature(entity_id, target):
                 changed.append(entity_id)
+                if self.guarding:
+                    # A change in HA Climate itself holds until the next switching moment.
+                    self._set_override(room, entity_id, target, "ha_climate")
         self.async_update_listeners()
         return changed
 
@@ -1895,8 +2171,11 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
              "partial": "Deels thuis ingeschakeld"}[mode]
             + (f" tot {dt_util.as_local(until).strftime('%d-%m %H:%M')}" if until and mode != "partial" else ""),
         )
+        # Choosing a mode by hand puts every thermostat back on the schedule.
+        self._stored["overrides"] = {}
+        self._guards.clear()
         self._async_save()
-        await self._async_tick(dt_util.now())
+        await self._async_tick(dt_util.now(), resync=True)
 
     def _room_away(self, room: dict[str, Any], presence: dict[str, Any], now: datetime) -> str | None:
         """"away", "vacation" or None for one room (a vacation ends early enough to warm up)."""

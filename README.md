@@ -44,7 +44,20 @@ De comforttemperatuur is de temperatuur waarop een kamer staat als hij niet verl
 * **Per thermostaat** (kamerpagina of *Comforttemperaturen*): een lus kan een eigen waarde krijgen, bijv. de keukenlus 0,5 °C lager dan de woonkamer. *Volg kamer* maakt dat weer ongedaan.
 * **Alle kamers −0,5 °C / +0,5 °C** in één keer. De tips *Overal 0,5 °C lager* en *Kamer staat warmer dan de rest* hebben een knop om dat direct toe te passen.
 
-Een wijziging wordt meteen op de thermostaten gezet. Staat een kamer op dat moment verlaagd, dan schuift een relatieve verlaging mee en wordt bij het opwarmen de nieuwe waarde hersteld (een lus die 's nachts met de hand is veranderd blijft ongemoeid). Elke wijziging komt in het logboek. WebSocket: `ha_climate/comfort/set` (`room_id`, `day_temp` en/of `loop_temps`: `{entity_id: temp | null}`) en `ha_climate/comfort/shift` (`delta`, optioneel `room_ids`).
+Een wijziging wordt meteen op de thermostaten gezet. Staat een kamer op dat moment verlaagd, dan schuift een relatieve verlaging mee en wordt bij het opwarmen de nieuwe waarde hersteld (met *Niet bewaken* blijft een lus die 's nachts met de hand is veranderd ongemoeid). Elke wijziging komt in het logboek. WebSocket: `ha_climate/comfort/set` (`room_id`, `day_temp` en/of `loop_temps`: `{entity_id: temp | null}`) en `ha_climate/comfort/shift` (`delta`, optioneel `room_ids`).
+
+## HA Climate is de baas
+
+HA Climate controleert elke minuut of elke thermostaat van een kamer met een vaste comforttemperatuur op de juiste waarde staat: de comforttemperatuur, of de verlaagde waarde tijdens de nacht, afwezig, deels thuis of vakantie. De verlaagde waarde wordt altijd vanaf de comforttemperatuur berekend, niet vanaf wat de thermostaat toevallig aangeeft.
+
+Wordt een setpoint **ergens anders** gewijzigd – een andere thermostaatkaart, een automatisering, de thermostaat zelf, of een reset of ETS-download van een KNX-actor die de setpoints terugzet – dan:
+
+* krijg je een **melding** in Home Assistant (wie het deed, als HA dat weet), staat het in het logboek, en komt er een event `ha_climate_manual_change` op de bus (`entity_id`, `room`, `temperature`, `desired`, `action`), handig voor een pushbericht;
+* wordt de thermostaat **teruggezet** (standaard), of – met *Instellingen → HA Climate is de baas → Aanhouden tot het volgende schakelmoment* – blijft de waarde staan tot het schema weer schakelt (begin of einde nacht, afwezig, thuis …). *Niet bewaken* geeft het oude gedrag: een handmatige wijziging wint.
+
+Springt een thermostaat steeds terug (bijv. een actor die zijn eigen setpoint blijft opleggen), dan probeert HA Climate het nog één keer na 5 minuten, en meldt daarna dat het niet lukt in plaats van eindeloos te blijven zetten. Net na het zetten krijgt een thermostaat 3 minuten om de nieuwe waarde terug te melden.
+
+**Doel nu** (−/+ op de kamerkaart) is een tijdelijke wijziging tot het volgende schakelmoment; op de kaart staat dan *tijdelijk · tot schakelmoment* met een knop **terug naar schema**. Een **aanwezigheidsknop** (*Automatisch*, *Thuis*, …) zet alle kamers direct en zonder meldingen terug op het schema, en een nieuwe comforttemperatuur vervangt een tijdelijke waarde van die kamer. WebSocket: `ha_climate/room/resume` (optioneel `room_id`).
 
 ## Vochtigheid en schimmelrisico
 

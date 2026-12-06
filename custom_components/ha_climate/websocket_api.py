@@ -35,6 +35,9 @@ from .const import (
     CONF_AIRCO_BOOST,
     CONF_AIRCO_MODE,
     CONF_AWAY_AIRCOS_OFF,
+    CONF_MANUAL_CHANGES,
+    DEFAULT_MANUAL_CHANGES,
+    MANUAL_CHANGE_MODES,
     CONF_AWAY_DELAY,
     CONF_AWAY_ENTITIES,
     CONF_AWAY_OFFSET,
@@ -112,6 +115,7 @@ SETTING_KEYS = (
     CONF_FIREPLACE_CLIMATE,
     CONF_FIREPLACE_TEMP_SENSOR,
     CONF_FIREPLACE_THRESHOLD,
+    CONF_MANUAL_CHANGES,
     *BOILER_KEYS,
 )
 ROOM_KEYS = (
@@ -201,6 +205,7 @@ SETTINGS_SCHEMA = vol.Schema(
         vol.Optional(CONF_AWAY_OFFSET): vol.All(vol.Coerce(float), vol.Range(min=-10, max=0)),
         vol.Optional(CONF_VACATION_TEMP): vol.All(vol.Coerce(float), vol.Range(min=5, max=25)),
         vol.Optional(CONF_AWAY_AIRCOS_OFF): bool,
+        vol.Optional(CONF_MANUAL_CHANGES): vol.In(MANUAL_CHANGE_MODES),
         vol.Optional(CONF_GAS_SENSOR): vol.Match(r"^sensor\.[a-z0-9_]+$"),
         vol.Optional(CONF_GAS_PRICE): vol.Any(
             None, vol.All(vol.Coerce(float), vol.Range(min=0, max=10))
@@ -258,6 +263,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
         ws_comfort_shift,
         ws_presence,
         ws_airco_presence,
+        ws_resume_schedule,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -319,9 +325,19 @@ def _room_payload(coordinator: HaClimateCoordinator, room: dict[str, Any]) -> di
     next_start = coordinator.next_heating_start(room)
     plan = coordinator.preheat_plan(room)
     humidity = coordinator.humidity_info(room, measured)
+    guarding = coordinator.guarding
     for loop in measured["loops"]:
         loop["comfort"] = _round(schedule.comfort_for(loop["entity_id"]), 2)
         loop["own_comfort"] = schedule.loop_temps.get(loop["entity_id"])
+        override = coordinator.override(room, loop["entity_id"]) if guarding else None
+        loop["override"] = (
+            {"target": override["target"], "by": override.get("by"), "since": override.get("since")}
+            if override
+            else None
+        )
+        loop["desired"] = _round(
+            coordinator.desired_target(room, loop["entity_id"]) if guarding else None, 2
+        )
     return {
         "id": room_id,
         "name": room[CONF_ROOM_NAME],
@@ -341,6 +357,7 @@ def _room_payload(coordinator: HaClimateCoordinator, room: dict[str, Any]) -> di
             ],
         },
         "enabled": coordinator.room_enabled(room_id),
+        "overridden": any(loop["override"] for loop in measured["loops"]),
         "setback_active": coordinator.room_setback_active(room_id),
         "status": coordinator.room_status(room),
         "has_fireplace": coordinator.room_has_fireplace(room),
@@ -422,6 +439,7 @@ async def ws_state(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
         (CONF_AWAY_OFFSET, DEFAULT_AWAY_OFFSET),
         (CONF_VACATION_TEMP, DEFAULT_VACATION_TEMP),
         (CONF_AWAY_AIRCOS_OFF, True),
+        (CONF_MANUAL_CHANGES, DEFAULT_MANUAL_CHANGES),
     ):
         if settings.get(key) is None:
             settings[key] = default
@@ -1081,3 +1099,28 @@ async def ws_airco_presence(hass, connection, msg, entry: HaClimateConfigEntry) 
         return
     await coordinator.async_airco_presence(room, msg["hours"])
     connection.send_result(msg["id"], coordinator.airco_status(room))
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "ha_climate/room/resume",
+        vol.Optional("entry_id"): str,
+        vol.Optional("room_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_entry
+async def ws_resume_schedule(hass, connection, msg, entry: HaClimateConfigEntry) -> None:
+    """Drop temporary setpoints of a room (or all rooms): back to the schedule."""
+    coordinator = entry.runtime_data
+    room = None
+    if "room_id" in msg and (room := _room_or_error(connection, msg, coordinator)) is None:
+        return
+    await coordinator.async_resume_schedule(room)
+    coordinator.log_event(
+        "settings",
+        f"{room[CONF_ROOM_NAME]}: terug naar het schema" if room else "Alle kamers terug naar het schema",
+        room[CONF_ROOM_ID] if room else None,
+    )
+    connection.send_result(msg["id"], {})
