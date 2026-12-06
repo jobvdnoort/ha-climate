@@ -10,7 +10,7 @@ NAME: Final = "HA Climate"
 # Version of the code that is running (kept equal to manifest.json and the
 # panel). Loaded once at start, so the panel can tell when Home Assistant still
 # runs an older version after an update and needs a restart.
-VERSION: Final = "2.12.0"
+VERSION: Final = "2.13.0"
 
 # --- Configuration keys -----------------------------------------------------
 CONF_OUTDOOR_SENSOR: Final = "outdoor_sensor"
@@ -81,6 +81,16 @@ DEFAULT_AWAY_DELAY: Final = 60
 DEFAULT_AWAY_OFFSET: Final = -2.0
 DEFAULT_VACATION_TEMP: Final = 15.0
 HOME_STATES: Final = frozenset({"home", "on"})
+
+# What happens when a thermostat setpoint is changed outside HA Climate (another
+# card, an automation, the KNX bus, a device reset): "revert" (HA Climate is the
+# boss: set it back and notify), "temporary" (keep it until the next switching
+# moment and notify) or "ignore" (old behaviour: a manual change wins).
+CONF_MANUAL_CHANGES: Final = "manual_changes"
+MANUAL_CHANGE_MODES: Final = ("revert", "temporary", "ignore")
+DEFAULT_MANUAL_CHANGES: Final = "revert"
+# Fired on the bus when a thermostat was changed outside HA Climate.
+EVENT_MANUAL_CHANGE: Final = f"{DOMAIN}_manual_change"
 
 CONF_FIREPLACE_CLIMATE: Final = "fireplace_climate"
 CONF_FIREPLACE_TEMP_SENSOR: Final = "fireplace_temp_sensor"

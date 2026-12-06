@@ -7,7 +7,7 @@
  */
 
 // Keep equal to manifest.json and const.VERSION.
-const PANEL_VERSION = "2.12.0";
+const PANEL_VERSION = "2.13.0";
 
 const TABS = [
   { id: "rooms", label: "Kamers", icon: "M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z" },
@@ -627,6 +627,14 @@ class HaClimatePanel extends HTMLElement {
     </div>`;
   }
 
+  /* A temporary setpoint (Doel nu, or kept from a change elsewhere) until the next switching moment. */
+  _overrideNote(room) {
+    if (!room.overridden) return "";
+    const by = room.loops.some((l) => l.override?.by === "extern") ? "handmatig elders" : "tijdelijk";
+    return `<div class="sp-override muted small" title="Geldt tot het volgende schakelmoment van het schema">${by} · tot schakelmoment${this._admin
+      ? ` <button class="btn text small" data-action="room-resume" data-room="${room.id}">terug naar schema</button>` : ""}</div>`;
+  }
+
   _renderRoomCard(room) {
     const admin = this._admin;
     const status = STATUS[room.status] || STATUS.idle;
@@ -654,6 +662,7 @@ class HaClimatePanel extends HTMLElement {
                 <span class="sp-value">${fmt(this._pendingTemp[room.id] ?? room.target_temperature, 1)}</span><small>°C</small></button>
               ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="0.5" aria-label="Doeltemperatuur hoger">+</button>` : ""}
             </div>
+            ${this._overrideNote(room)}
           </div>` : `<div class="rc-target"><div class="muted small">Airco-kamer</div><div class="muted small">${esc(AIRCO_MODE_LABEL[room.airco_control?.mode] || "")}</div></div>`}
         </div>
         <div class="spark">${trace ? sparkline(trace, warm ? status.color : "var(--muted)") : '<div class="spark-empty"></div>'}
@@ -712,6 +721,8 @@ class HaClimatePanel extends HTMLElement {
           <div class="lr-icon ${l.hvac_action === "heating" ? "on" : ""}"><svg viewBox="0 0 24 24"><path d="${ICONS.radiator}"/></svg></div>
           <div class="lr-main"><div>${esc(l.name || l.entity_id)}</div>
             <div class="muted small">${l.available ? `${fmt(l.current_temperature, 1, "°C")} · doel nu ${fmt(l.target_temperature, 1, "°C")}${l.hvac_action === "heating" ? " · verwarmt" : ""}` : "niet beschikbaar"}
+            ${l.override ? ` · <b>tijdelijk ${fmt(l.override.target, 1, "°C")}</b> ${l.override.by === "extern" ? "(buiten HA Climate gezet)" : ""} tot het volgende schakelmoment` : ""}
+            ${l.desired !== null && l.desired !== undefined && l.available && Math.abs(l.desired - (l.target_temperature ?? l.desired)) > 0.05 ? ` · HA Climate zet hem op ${fmt(l.desired, 1, "°C")}` : ""}
             · ${own ? "eigen comfort" : "volgt kamer"}${own && admin ? ` <button class="btn text small" data-action="loop-reset" data-room="${room.id}" data-entity="${esc(l.entity_id)}">volg kamer</button>` : ""}</div></div>
           ${this._comfortControl(room, l.entity_id)}
         </div>`;
@@ -740,6 +751,7 @@ class HaClimatePanel extends HTMLElement {
                     <span class="sp-value">${fmt(this._pendingTemp[room.id] ?? room.target_temperature, 1)}</span><small>°C</small></button>
                   ${admin ? `<button class="step-btn" data-action="room-temp" data-room="${room.id}" data-delta="0.5">+</button>` : ""}
                 </div>
+                ${this._overrideNote(room)}
               </div>
             </div>
             <div class="facts">
@@ -1888,6 +1900,20 @@ class HaClimatePanel extends HTMLElement {
           <p class="muted small">Geldt voor alle kamers. Per kamer afwijken of optimum start aanzetten doe je op het tabblad Schema's.</p>
         </section>
         <section class="card">
+          <h3>HA Climate is de baas</h3>
+          <div class="form-grid">
+            <label class="field"><span>Thermostaat ergens anders gewijzigd</span><select name="manual_changes" ${dis}>
+              <option value="revert" ${(st.manual_changes || "revert") === "revert" ? "selected" : ""}>Terugzetten en melden</option>
+              <option value="temporary" ${st.manual_changes === "temporary" ? "selected" : ""}>Aanhouden tot het volgende schakelmoment en melden</option>
+              <option value="ignore" ${st.manual_changes === "ignore" ? "selected" : ""}>Niet bewaken (handmatige wijziging wint)</option></select></label>
+          </div>
+          <p class="muted small">HA Climate controleert elke minuut of elke thermostaat op de juiste waarde staat: de comforttemperatuur van de kamer,
+            of de verlaagde waarde tijdens de nacht, afwezig of vakantie. Wordt een setpoint ergens anders gewijzigd – een andere kaart, een automatisering,
+            de thermostaat zelf of een reset/ETS-download van de actor – dan krijg je een melding en wordt hij teruggezet (of tijdelijk aangehouden).
+            Gebruik je <i>Doel nu</i> op een kamerkaart, dan geldt die waarde tot het volgende schakelmoment. Kies je bovenaan een aanwezigheidsmodus
+            (bijv. <i>Automatisch</i>), dan gaan alle kamers direct terug naar het schema. Alleen kamers met een vaste comforttemperatuur worden bewaakt.</p>
+        </section>
+        <section class="card">
           <h3>Afwezig &amp; vakantie</h3>
           <p class="muted small">Kies de personen (of trackers) van het huishouden. Zijn ze allemaal langer dan de wachttijd weg, dan gaat de verwarming lager;
             komt er iemand thuis, dan meteen terug naar comfort. Een tracker zonder status telt als thuis.
@@ -2132,6 +2158,9 @@ class HaClimatePanel extends HTMLElement {
         await this._call({ type: "ha_climate/comfort/shift", delta }, `Alle kamers ${text}`);
         break;
       }
+      case "room-resume":
+        await this._call({ type: "ha_climate/room/resume", room_id: el.dataset.room }, "Terug naar het schema");
+        break;
       case "loop-reset":
         await this._call(
           { type: "ha_climate/comfort/set", room_id: el.dataset.room, loop_temps: { [el.dataset.entity]: null } },
@@ -2362,7 +2391,8 @@ class HaClimatePanel extends HTMLElement {
     this._tempTimers[roomId] = setTimeout(async () => {
       try {
         const res = await this._ws({ type: "ha_climate/room/set_temperature", room_id: roomId, temperature: next });
-        this._toast(`${room.name}: ${fmt(next, 1)} °C op ${res.entities.length} lus${res.entities.length === 1 ? "" : "sen"}`);
+        const until = this._state.settings?.manual_changes !== "ignore" ? " tot het volgende schakelmoment" : "";
+        this._toast(`${room.name}: ${fmt(next, 1)} °C op ${res.entities.length} lus${res.entities.length === 1 ? "" : "sen"}${until}`);
       } catch (err) {
         this._toast(err?.message || "Instellen mislukt", true);
       }
@@ -2604,6 +2634,7 @@ class HaClimatePanel extends HTMLElement {
       away_offset: numOrNull(get("away_offset")) ?? -2,
       vacation_temp: numOrNull(get("vacation_temp")) ?? 15,
       away_aircos_off: form.querySelector('[name="away_aircos_off"]').checked,
+      manual_changes: get("manual_changes") || "revert",
       fireplace_climate: get("fireplace_climate") || null,
       fireplace_temp_sensor: get("fireplace_temp_sensor") || null,
       fireplace_threshold: numOrNull(get("fireplace_threshold")),
@@ -3331,6 +3362,8 @@ const STYLE = `
   .deg { font-size: 16px; color: var(--muted); margin: 4px 10px 0 2px; }
   .rc-target { text-align: right; }
   .rc-target .thermo { margin-top: 2px; }
+  .sp-override { margin-top: 2px; white-space: nowrap; }
+  .sp-override .btn { padding: 0 4px; min-height: 0; }
   .hum { display: inline-flex; align-items: center; gap: 3px; font-size: 13px; color: var(--hum, var(--muted)); margin-top: 6px; white-space: nowrap; }
   .hum svg { width: 14px; height: 14px; fill: var(--hum, var(--muted)); }
   .spark { position: relative; margin: 8px -16px 0; height: 64px; }

@@ -760,3 +760,60 @@ def ventilation_effect(
     else:
         verdict = "neutral"
     return {"indoor_abs": inside, "outdoor_abs": outside, "after": after, "verdict": verdict}
+
+
+# ---------------------------------------------------------------------------
+# HA Climate is the boss: keep every thermostat on the value it should have
+# ---------------------------------------------------------------------------
+GUARD_RETRY = timedelta(minutes=5)
+# A thermostat that was just set may report the new setpoint a little later.
+GUARD_SETTLE = timedelta(minutes=3)
+GUARD_MAX_ATTEMPTS = 3
+
+
+def same_temperature(a: float | None, b: float | None, step: float | None = None) -> bool:
+    """Whether two setpoints are equal within half a thermostat step."""
+    if a is None or b is None:
+        return False
+    tolerance = max(0.05, (step or 0) / 2 - 0.01)
+    return abs(a - b) <= tolerance
+
+
+def guard_action(
+    current: float,
+    desired: float,
+    known: float | None,
+    guard: dict | None,
+    now: datetime,
+    step: float | None = None,
+) -> tuple[str, dict | None]:
+    """Decide what to do with a thermostat whose setpoint may have been changed.
+
+    ``known`` is the last setpoint HA Climate set or accepted on this
+    thermostat (None when it never did). ``guard`` remembers an earlier
+    deviation: {"value", "count", "at" (iso)}. Returns (action, new guard):
+
+    * ``ok``      – the thermostat is where it should be
+    * ``sync``    – it is still on a value HA Climate set itself (the schedule
+      moved on, or there is no history yet): set it without a notification
+    * ``changed`` – somebody else changed it: notify and handle per setting
+    * ``retry``   – the same deviation came back: set it again, no new notification
+    * ``wait``    – the same deviation, too soon to try again
+    * ``give_up`` – it keeps coming back: stop trying and say so once
+    * ``stopped`` – given up earlier on this value
+    """
+    if same_temperature(current, desired, step):
+        return "ok", None
+    if known is None or same_temperature(current, known, step):
+        return "sync", None
+    if guard is not None and same_temperature(current, guard.get("value"), step):
+        count = int(guard.get("count", 1))
+        if count >= GUARD_MAX_ATTEMPTS:
+            return "stopped", guard
+        at = guard.get("at")
+        last = datetime.fromisoformat(at) if isinstance(at, str) else at
+        if last is not None and now - last < GUARD_RETRY:
+            return "wait", guard
+        new = {"value": current, "count": count + 1, "at": now.isoformat()}
+        return ("give_up" if new["count"] >= GUARD_MAX_ATTEMPTS else "retry"), new
+    return "changed", {"value": current, "count": 1, "at": now.isoformat()}
