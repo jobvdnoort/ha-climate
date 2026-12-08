@@ -7,7 +7,7 @@
  */
 
 // Keep equal to manifest.json and const.VERSION.
-const PANEL_VERSION = "2.13.0";
+const PANEL_VERSION = "2.14.0";
 
 const TABS = [
   { id: "rooms", label: "Kamers", icon: "M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z" },
@@ -601,13 +601,13 @@ class HaClimatePanel extends HTMLElement {
       detail = `${lowered ? `${lowered} kamer${lowered === 1 ? "" : "s"} iets kouder` : "Stel bij Schema's per kamer in wat kouder mag"} · tot er iemand anders thuiskomt (uiterlijk middernacht)`;
       if (p.away_at) detail += ` · iedereen weg: afwezig om ${timeOf(p.away_at)}`;
     } else if (p.partial) {
-      detail = `Iedereen weg sinds ${timeOf(p.since)} · bij thuiskomst weer deels thuis`;
+      detail = `Iedereen weg sinds ${timeOf(p.since)}${p.return_at ? ` · warm om ${timeOf(p.return_at)}` : ""} · bij thuiskomst weer deels thuis`;
     } else if (p.source === "manual") {
       detail = `Handmatig${p.until ? ` tot ${dateTimeLabel(p.until)}` : " tot je het terugzet"}`;
       if (p.mode === "vacation") detail += " · opwarmen begint op tijd vóór je terugkomt";
     } else if (p.source === "auto") {
       const away = people.filter((x) => !x.home).length;
-      if (p.mode === "away") detail = `Iedereen weg sinds ${timeOf(p.since)}`;
+      if (p.mode === "away") detail = `Iedereen weg sinds ${timeOf(p.since)}${p.return_at ? ` · warm bij thuiskomst om ${timeOf(p.return_at)}` : ""}`;
       else if (p.away_at) detail = `Iedereen weg sinds ${timeOf(p.since)} · verlagen om ${timeOf(p.away_at)} als niemand terugkomt`;
       else detail = `${people.length - away} van ${people.length} thuis`;
     } else {
@@ -1927,12 +1927,15 @@ class HaClimatePanel extends HTMLElement {
           <div class="form-grid">
             <label class="field"><span>Wachttijd (min) voor verlagen</span><input name="away_delay" type="number" min="0" max="1440" value="${st.away_delay}" ${dis}></label>
             <label class="field"><span>Verlaging bij afwezig (°C)</span><input name="away_offset" type="number" step="0.5" min="-10" max="0" value="${st.away_offset}" ${dis}></label>
+            <label class="field"><span>Meestal weer thuis om</span><input name="away_return" type="time" value="${hhmm(st.away_return)}" ${dis}></label>
             <label class="field"><span>Temperatuur bij vakantie (°C)</span><input name="vacation_temp" type="number" step="0.5" min="5" max="25" value="${st.vacation_temp}" ${dis}></label>
           </div>
           <label class="check inline"><input type="checkbox" name="away_aircos_off" ${st.away_aircos_off !== false ? "checked" : ""} ${dis}>
             <span>Airco's uitzetten als iedereen weg is</span></label>
           <p class="muted small">Met de wachttijd (bijv. 60 min) verlaagt een rondje met de hond niets. Vloerverwarming reageert traag: korte afwezigheid levert weinig op,
-            een werkdag wel. Bij vakantie begint het opwarmen op tijd vóór de terugkomst (zoals optimum start).</p>
+            een werkdag wel. Is iedereen automatisch weg, dan begint het opwarmen op tijd om bij <i>Meestal weer thuis om</i> (bijv. 17:00) weer op comfort te zijn;
+            daarna blijft het op comfort tot er iemand thuiskomt. Leeg laten = pas opwarmen bij thuiskomst. Ben je langer weg, kies dan <i>Vakantie</i>:
+            daar begint het opwarmen op tijd vóór de terugkomst (zoals optimum start).</p>
         </section>
         <section class="card">
           <h3>4 · Besparing meten</h3>
@@ -2633,6 +2636,7 @@ class HaClimatePanel extends HTMLElement {
       away_delay: numOrNull(get("away_delay")) ?? 60,
       away_offset: numOrNull(get("away_offset")) ?? -2,
       vacation_temp: numOrNull(get("vacation_temp")) ?? 15,
+      away_return: get("away_return") || "",
       away_aircos_off: form.querySelector('[name="away_aircos_off"]').checked,
       manual_changes: get("manual_changes") || "revert",
       fireplace_climate: get("fireplace_climate") || null,

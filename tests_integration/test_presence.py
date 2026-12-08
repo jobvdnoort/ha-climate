@@ -32,13 +32,13 @@ def _states(hass) -> None:
     hass.states.async_set("person.b", "home")
 
 
-async def _setup(hass):
+async def _setup(hass, away_return: str = ""):
     entry = MockConfigEntry(
         domain=DOMAIN, version=1, minor_version=3,
         data={"outdoor_sensor": "sensor.outside", "gas_sensor": "sensor.gas", "heating_limit": 18.0},
         options={"rooms": [dict(r) for r in ROOMS], "night_start": "22:00:00", "night_end": "06:30:00",
                  "night_offset": -2.0, "away_entities": ["person.a", "person.b"], "away_delay": 60,
-                 "away_offset": -3.0, "vacation_temp": 15.0},
+                 "away_offset": -3.0, "vacation_temp": 15.0, "away_return": away_return},
     )
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -127,6 +127,55 @@ async def test_away_after_delay_and_vacation(hass, ha_climate_enabled, hass_ws_c
     assert not (await client.receive_json())["success"]
     await client.send_json_auto_id({"type": "ha_climate/presence/set", "mode": "auto"})
     assert (await client.receive_json())["success"]
+
+
+@pytest.mark.usefixtures("recorder_mock")
+async def test_away_warms_up_for_return_time(hass, ha_climate_enabled, hass_ws_client) -> None:
+    """Everybody away for the day: warm again by the usual return time."""
+    _states(hass)
+    temps = async_mock_service(hass, "climate", "set_temperature")
+    async_mock_service(hass, "climate", "set_hvac_mode")
+    start = dt_util.now()
+    back = (start + timedelta(hours=8)).replace(second=0, microsecond=0)
+    entry = await _setup(hass, back.strftime("%H:%M:%S"))
+    coordinator = entry.runtime_data
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id({"type": "ha_climate/master/set", "enabled": False})
+    assert (await client.receive_json())["success"]
+    room = coordinator.room("r1")
+
+    hass.states.async_set("person.a", "not_home")
+    hass.states.async_set("person.b", "not_home")
+    left = dt_util.as_local(hass.states.get("person.b").last_changed)
+    presence = coordinator.presence(left + timedelta(minutes=61))
+    assert presence["mode"] == "away"
+    assert dt_util.parse_datetime(presence["return_at"]) == back
+
+    # During the day: lowered (21 − 3).
+    temps.clear()
+    await coordinator._async_tick(left + timedelta(minutes=61))  # noqa: SLF001
+    assert {c.data["entity_id"]: c.data["temperature"] for c in temps} == {"climate.loop1": 18.0}
+    hass.states.async_set("climate.loop1", "heat", {"temperature": 18.0, "current_temperature": 18.5, "hvac_action": "idle", "min_temp": 5})
+
+    # Early enough before the return time: back to comfort, shown as preheating.
+    lead = coordinator.preheat_plan(room).lead
+    temps.clear()
+    await coordinator._async_tick(back - lead - timedelta(minutes=5))  # noqa: SLF001
+    assert temps == []
+    await coordinator._async_tick(back - lead + timedelta(minutes=1))  # noqa: SLF001
+    assert {c.data["entity_id"]: c.data["temperature"] for c in temps} == {"climate.loop1": 21.0}
+    hass.states.async_set("climate.loop1", "heat", {"temperature": 21.0, "current_temperature": 20.9, "hvac_action": "heating", "min_temp": 5})
+
+    # Warmer now (a shorter lead), still nobody home: it keeps warming up.
+    temps.clear()
+    await coordinator._async_tick(back - lead + timedelta(minutes=2))  # noqa: SLF001
+    assert temps == []
+
+    # Leaving in the evening: lowered again, warm the next day at the return time.
+    presence = coordinator._with_return(  # noqa: SLF001
+        {"mode": "away", "since": (back + timedelta(hours=2)).isoformat()}
+    )
+    assert dt_util.parse_datetime(presence["return_at"]) == back + timedelta(days=1)
 
 
 @pytest.mark.usefixtures("recorder_mock")

@@ -10,7 +10,7 @@ NAME: Final = "HA Climate"
 # Version of the code that is running (kept equal to manifest.json and the
 # panel). Loaded once at start, so the panel can tell when Home Assistant still
 # runs an older version after an update and needs a restart.
-VERSION: Final = "2.13.0"
+VERSION: Final = "2.14.0"
 
 # --- Configuration keys -----------------------------------------------------
 CONF_OUTDOOR_SENSOR: Final = "outdoor_sensor"
@@ -75,11 +75,18 @@ CONF_AWAY_DELAY: Final = "away_delay"  # minutes everybody must be gone
 CONF_AWAY_OFFSET: Final = "away_offset"  # °C relative to comfort while away
 CONF_VACATION_TEMP: Final = "vacation_temp"  # °C during a vacation
 CONF_AWAY_AIRCOS_OFF: Final = "away_aircos_off"
+# Time somebody is normally home again after everybody left ("" = no time):
+# the setback ends early enough to be warm by then. Longer absences: vacation.
+CONF_AWAY_RETURN: Final = "away_return"
 # Per room: °C lower while not everybody is home (0 = stay on comfort).
 CONF_PARTIAL_OFFSET: Final = "partial_offset"
 DEFAULT_AWAY_DELAY: Final = 60
 DEFAULT_AWAY_OFFSET: Final = -2.0
 DEFAULT_VACATION_TEMP: Final = 15.0
+DEFAULT_AWAY_RETURN: Final = "17:00:00"
+# Warm-up lead when the room model cannot estimate one yet.
+DEFAULT_AWAY_LEAD: Final = timedelta(hours=2)
+DEFAULT_VACATION_LEAD: Final = timedelta(hours=6)
 HOME_STATES: Final = frozenset({"home", "on"})
 
 # What happens when a thermostat setpoint is changed outside HA Climate (another
