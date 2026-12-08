@@ -49,3 +49,15 @@ def test_restore_value():
     assert calc.restore_value(20.0, 19.0, 21.0) is None
     # Unknown current value -> restore.
     assert calc.restore_value(None, 19.0, 21.0) == 21.0
+
+
+def test_expected_return_same_day_or_next() -> None:
+    from datetime import datetime, time, timedelta, timezone
+
+    from custom_components.ha_climate.calculations import expected_return
+
+    tz = timezone(timedelta(hours=1))
+    morning = datetime(2026, 12, 8, 8, 15, tzinfo=tz)
+    assert expected_return(morning, time(17, 0)) == datetime(2026, 12, 8, 17, 0, tzinfo=tz)
+    evening = datetime(2026, 12, 8, 19, 0, tzinfo=tz)
+    assert expected_return(evening, time(17, 0)) == datetime(2026, 12, 9, 17, 0, tzinfo=tz)

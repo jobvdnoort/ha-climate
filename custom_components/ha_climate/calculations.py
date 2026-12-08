@@ -173,6 +173,16 @@ def parse_time(value: str | time) -> time:
     return time(parts[0], parts[1], parts[2])
 
 
+def expected_return(since: datetime, back: time) -> datetime:
+    """First moment at the usual return time at or after everybody left.
+
+    Leaving at 08:00 with a return time of 17:00 gives 17:00 the same day;
+    leaving at 19:00 gives 17:00 the next day.
+    """
+    moment = datetime.combine(since.date(), back, tzinfo=since.tzinfo)
+    return moment if moment >= since else moment + timedelta(days=1)
+
+
 def parse_periods(value: object) -> tuple[tuple[time, time], ...]:
     """Parse configured comfort periods into sorted (start, end) tuples.
 

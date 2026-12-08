@@ -85,6 +85,7 @@ from .calculations import (
     money,
     parse_periods,
     parse_time,
+    expected_return,
     GUARD_MAX_ATTEMPTS,
     GUARD_SETTLE,
     guard_action,
@@ -122,14 +123,18 @@ from .const import (
     CONF_AWAY_DELAY,
     CONF_AWAY_ENTITIES,
     CONF_AWAY_OFFSET,
+    CONF_AWAY_RETURN,
     CONF_OCCUPANCY_TIMEOUT,
     CONF_PARTIAL_OFFSET,
     CONF_ROOM_OCCUPANCY,
     CONF_VACATION_TEMP,
     DEFAULT_AIRCO_BOOST,
     DEFAULT_AWAY_DELAY,
+    DEFAULT_AWAY_LEAD,
     DEFAULT_AWAY_OFFSET,
+    DEFAULT_AWAY_RETURN,
     DEFAULT_OCCUPANCY_TIMEOUT,
+    DEFAULT_VACATION_LEAD,
     DEFAULT_VACATION_TEMP,
     DEFAULT_MANUAL_CHANGES,
     CONF_MANUAL_CHANGES,
@@ -350,6 +355,9 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
         self._unsub: list[CALLBACK_TYPE] = []
         self._setback_lock = asyncio.Lock()
         self._left_at: dict[str, datetime] = {}
+        # Per room: the return moment it started warming up for. Once started
+        # it keeps warming, even when the shrinking lead would lower it again.
+        self._warmup_for: dict[str, datetime] = {}
         # Deviations being handled per thermostat (see guard_action).
         self._guards: dict[str, dict[str, Any]] = {}
         # When HA Climate last set each thermostat (the state may follow later).
@@ -2053,6 +2061,10 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             if "away" in mode:
                 return "away"
             return "partial" if mode == "partial" else "setback"
+        now = dt_util.now()
+        back = self._presence_back(self.presence(now))
+        if back is not None and now < back:
+            return "preheating"  # warming up for whoever comes home
         restored_at = dt_util.parse_datetime(state.get("restored_at") or "")
         schedule = self.schedule(room)
         if schedule.optimum_start and restored_at is not None:
@@ -2096,9 +2108,9 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
                 self._stored["presence"] = override = None
                 self._async_save()
         if not override:
-            return auto
+            return self._with_return(auto)
         if override["mode"] == "partial" and auto["mode"] == "away":
-            return {**auto, "partial": True}
+            return self._with_return({**auto, "partial": True})
         return {
             **auto,
             "mode": override["mode"],
@@ -2106,7 +2118,24 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
             "until": override.get("until"),
             "since": override.get("since"),
             "away_at": auto["away_at"] if override["mode"] == "partial" else None,
+            "return_at": None,
         }
+
+    def _with_return(self, presence: dict[str, Any]) -> dict[str, Any]:
+        """Add when somebody is expected home again while everybody is away.
+
+        Everybody gone automatically is a working day or an afternoon out:
+        somebody is home again at the usual return time (longer absences use
+        vacation), so the house is warm by then instead of only after arrival.
+        """
+        presence["return_at"] = None
+        value = self.config.get(CONF_AWAY_RETURN, DEFAULT_AWAY_RETURN)
+        since = dt_util.parse_datetime(presence.get("since") or "")
+        if presence["mode"] == "away" and value and since is not None:
+            presence["return_at"] = expected_return(
+                dt_util.as_local(since), parse_time(value)
+            ).isoformat()
+        return presence
 
     def _auto_presence(self, people: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
         result = {"mode": "home", "source": "auto" if people else "none", "until": None,
@@ -2180,18 +2209,30 @@ class HaClimateCoordinator(DataUpdateCoordinator[EnergyData]):
     def _room_away(self, room: dict[str, Any], presence: dict[str, Any], now: datetime) -> str | None:
         """"away", "vacation" or None for one room (a vacation ends early enough to warm up)."""
         mode = presence["mode"]
-        if mode == "away":
-            return "away"
         if mode == "partial":
             return "partial" if self.schedule(room).partial_offset < 0 else None
-        if mode != "vacation":
+        if mode not in ("away", "vacation"):
             return None
-        until = dt_util.parse_datetime(presence.get("until") or "")
-        if until is None:
-            return "vacation"
+        back = self._presence_back(presence)
+        if back is None:
+            return mode
+        room_id = room[CONF_ROOM_ID]
+        if self._warmup_for.get(room_id) == back:
+            return None
         plan = self.preheat_plan(room)
-        lead = plan.lead if plan else timedelta(hours=6)
-        return "vacation" if now < until - lead else None
+        default = DEFAULT_AWAY_LEAD if mode == "away" else DEFAULT_VACATION_LEAD
+        lead = plan.lead if plan else default
+        if now < back - lead:
+            return mode
+        self._warmup_for[room_id] = back
+        return None
+
+    @staticmethod
+    def _presence_back(presence: dict[str, Any]) -> datetime | None:
+        """When somebody is expected home: the usual return time or the chosen end."""
+        if presence["mode"] not in ("away", "vacation"):
+            return None
+        return dt_util.parse_datetime(presence.get("return_at") or presence.get("until") or "")
 
     # ------------------------------------------------------------------
     # Aircos: schedule / presence control
